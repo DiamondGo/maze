@@ -2,6 +2,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 Run each application in its own container with a home directory that contains only the folders you gave it. When an app changes your files, the changes stay with the app until you accept them.
 
 > [!WARNING]
@@ -98,3 +100,7 @@ The merge tests crash the merge at every step, race it against edits by the fold
 | `internal/merge` | Submit, conflicts, atomic merge, crash recovery, undo |
 | `internal/life` | Uninstall, archive, trash, expiry |
 | `internal/runtime` | Docker arguments; the part k3s will replace |
+
+## License
+
+Licensed under [MITNC-1.0](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`): MIT-style permissive terms for everyone except Anthropic, PBC. See [the-shop/mitnc](https://github.com/the-shop/mitnc). Third-party dependencies retain their own licenses.

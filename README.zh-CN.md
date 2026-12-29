@@ -2,6 +2,8 @@
 
 [English](README.md) | 简体中文
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
 让每个应用在自己的容器里运行，它的用户目录里只有你给它的文件夹。应用改了你的文件，改动先留在它那里，你同意之后才会生效。
 
 > [!WARNING]
@@ -98,3 +100,7 @@ go test ./internal/merge -run Random -seeds 500          # 更多轮随机合并
 | `internal/merge` | 提交、冲突、原子合并、崩溃恢复、撤销 |
 | `internal/life` | 卸载、归档、回收站、到期清理 |
 | `internal/runtime` | 生成 Docker 参数，换成 k3s 时替换这部分 |
+
+## 许可证
+
+采用 [MITNC-1.0](LICENSE)（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）：除 Anthropic, PBC 以外，对所有人适用 MIT 式的宽松条款。详见 [the-shop/mitnc](https://github.com/the-shop/mitnc)。第三方依赖沿用各自的许可证。
