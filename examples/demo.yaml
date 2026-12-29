@@ -1,0 +1,21 @@
+# 一个目录和一个应用。用法见 README.zh-CN.md
+kind: HomeDir
+metadata: {name: notes}
+spec:
+  path: Documents/Notes
+  accept:
+    - {from: demo, paths: ["inbox/**"], merge: auto}   # 这里的改动自动合并
+    - {from: "*", merge: review}                       # 其他的要确认
+---
+kind: App
+metadata: {name: demo}
+spec:
+  image: alpine:latest
+  command: [sh]
+  mounts:
+    - {dir: notes, mode: propose}
+---
+kind: MazePolicy
+metadata: {name: default}
+spec:
+  idleArchiveAfter: 90d
