@@ -171,10 +171,14 @@ AppState 在磁盘上就是 `.maze/apps/<应用>/state` 这样一个普通目录
 原则：**目录在哪个分区，数据就在哪个分区。**
 
 - **HomeDir 就是现有目录本身**，不复制、不转换。容器外的程序照常使用它。
-- **每个分区有一个 `.maze` 工作目录**，例如 `~/.maze`，存放该分区上的 AppState、改动层、归档和回收站。
-- **AppState 和缓存**默认放在 `$HOME` 所在分区，可以用 `state.storage` 指定别的 Linux 分区。
+- **每个分区有一个 `.maze` 工作目录**，主目录所在的分区是 `~/.maze`，其他分区用 `maze storage add` 登记。对某个 HomeDir 的改动层、提交、归档、回收站和撤销备份，都在它那个分区的 `.maze` 里。
+- 这样归档、合并、撤销全是同分区改名，不会把大文件搬到别的分区。
+- 应用归档时，一个条目在每个有关的分区上各有一个同名目录。先写好计划文件再移动，中断后按计划接着做。
+- 一个分区的 `.maze` 只归一套 maze 使用，否则同名应用会看到对方的数据。
+- 有登记过的分区没挂载时，所有命令都报错停下。不能跳过它，否则那里的改动会像不存在一样。
+- HomeDir 换到别的分区时，已有的未提交改动留在原处，处理完之后才换到新分区。
+- **AppState 和缓存**默认放在 `$HOME` 所在分区，计划用 `state.storage` 指定别的 Linux 分区（还没实现）。
 - **NTFS 分区**上的目录可以作为 HomeDir，内容留在原处。改动层和 AppState 依赖 Linux 的权限和扩展属性，所以放在 `$HOME` 分区。能否往 NTFS 合并取决于驱动是否支持原子交换，不支持时 maze 会在提交时拒绝。
-- 原型的简化：改动层目前都放在 `$HOME` 分区，还没有放到各自目录所在的分区。
 - **符号链接先解析成真实路径。** `Documents` 之类可能是指向同步盘（例如 OneDrive）目录的链接，应用里仍显示为 `~/Documents/...`。
 - HomeDir 之间不能互相包含，也不能包含 `.maze`，否则挂载外层就会暴露内层。
 
@@ -216,7 +220,7 @@ ext4 和 NTFS 没有快照，所以 overlay 直接叠在正在使用的目录上
 
 - 对只读底层的目录改名会返回 `EXDEV`。`mv` 会自动改为复制加删除，少数程序可能报错。
 - ext4 默认没有按目录的硬限额。原型还没有 `quota`，应用可能写满分区。
-- 应用能从自己的挂载表里看到主人目录在宿主机上的路径（只有路径，没有内容）。
+- 应用能从自己的挂载表里看到主人目录在宿主机上的路径（只有路径，没有内容）。在 k3s 上，`cow`/`propose` 挂载没有这个问题。
 - 程序若一直打开着旧文件往里写，合并之后它写的是备份里的那份。
 
 以后若某个目录位于 btrfs 子卷上，可以增加快照作为可选后端，得到完全固定的视图和文本三方合并。
@@ -236,6 +240,13 @@ ext4 和 NTFS 没有快照，所以 overlay 直接叠在正在使用的目录上
 - 宿主机浏览器通过 `http://<app>.localhost` 访问，由 k3s 自带的 Traefik 转发。
 - 访问外网需用 `internet:` 声明。NetworkPolicy 只认 IP，按域名放行需要出口代理，第一版只支持"全开"或"全关"。
 
+目前（第 2 步）的状态：还没有转发器，应用用对方的名字连接，例如 `postgres:5432`。实现上有几点要注意：
+
+- **策略生效有延迟。** Pod 刚启动时网络策略还没装好，实测约有 0.2 秒什么都能访问。所以应用启动前先运行一个 init 容器，反复连接 helper 的端口，连不上了才放行；15 秒后仍连得上就拒绝启动。集群不支持 NetworkPolicy 时也会因此拒绝，而不是悄悄失去隔离。
+- **连接要双方都声明**：一方 `connect`，另一方 `listen`。修改声明后立即对正在运行的应用生效，但已经建立的连接不会被切断。
+- **不给应用集群的 DNS**，已声明的应用名写进 `/etc/hosts`。否则应用能查到所有服务的名字，还能借域名查询把数据传出去。
+- `internet: any` 只包括公网地址，不包括本机、局域网和集群内部。例外是 53 端口，因为域名服务器通常在局域网里。
+
 很多程序把来自 `127.0.0.1` 的连接当作可信来源而不要求登录，这也是不默认全部互通的原因。
 
 ## 7. 权限
@@ -245,7 +256,9 @@ ext4 和 NTFS 没有快照，所以 overlay 直接叠在正在使用的目录上
 - 非 root 运行，去掉全部 capability，禁止提权，seccomp 用 `RuntimeDefault`
 - 根文件系统只读，只有 AppState、AppCache 和 `/tmp` 可写
 - 不挂 k8s 令牌，每个应用一个无权限的 ServiceAccount
-- 限制 CPU、内存和进程数
+- 限制 CPU、内存和进程数（k8s 不能按应用限制进程数，由 kubelet 的 `pod-max-pids` 统一限制）
+- 只读挂载要设 `recursiveReadOnly`，否则目录里若还挂着别的分区，那部分仍然可写
+- 关闭 `enableServiceLinks`，否则环境变量里会出现其他应用的名字和地址
 - `hostUsers: false`（用户命名空间）。**例外**：带 `cow`/`propose` 挂载的应用暂时不能用，因为 overlay 挂载不支持 ID 映射（已实测）
 - SSH 只提供 agent socket，不挂 `~/.ssh`
 - 不信任的应用可设 `sandbox: gvisor`
@@ -298,6 +311,13 @@ spec:
 | 转发器 | 原生 sidecar（`restartPolicy: Always` 的 init 容器） |
 | 合并 | 一次性 Job |
 
+在 CSI 驱动做好之前（第 2、3 步），由 `maze` 命令直接创建 Pod。每次运行有两个：
+
+- **helper**：挂载 overlay，退出时卸载，并充当网络隔离的探测目标。只有它有特权；应用没有 overlay 挂载时，它也没有特权。里面运行的 `maze-node` 是单独的小程序，不含 k8s 的库，方便审查。
+- **app**：应用本身，没有任何特权。
+
+`maze` 等到两个 Pod 都删除、overlay 卸载之后才算运行结束，这时才能提交改动。`maze` 自己被杀时 Pod 会留下，之后的命令会拒绝碰这个应用的数据，直到 `maze stop`。
+
 两个要点：
 
 - **数据的生死不交给 k8s。** AppState 不设指向 App 的 `ownerReferences`，否则删 App 会连带删数据。使用内联 CSI 卷，不产生 PV/PVC，也就没有回收策略误删的问题。
@@ -331,7 +351,8 @@ spec:
 `import`、`promote`、`grant`、`rebase`、`attic compress` 还没有实现。`adopt` 目前是 `maze apply --adopt`。
 
 ```text
-maze install | run | rm <app>          安装、运行、卸载
+maze runtime docker | k3s <kubeconfig>  选择用什么运行应用
+maze install | run | stop | rm <app>   安装、运行、停止、卸载
 maze import <app> <路径...>            把现有数据复制进 AppState
 maze diff | submit | rebase <app>      查看、提交改动，按主人的最新内容重建清单
 maze review                            处理等待确认的提交
@@ -353,13 +374,18 @@ maze adopt <旧数据> <app>              把旧数据交给另一个应用
 - Docker 的 local 卷驱动能直接挂 overlay，整个原型不需要 root
 - 合并在每一步崩溃、每个间隙被主人抢写时都不丢数据；随机测试与独立的三方合并模型一致
 - 目录改名返回 `EXDEV`
+- 目录在另一个分区时，改动层、提交、归档都留在那个分区；归档在每一步被杀后都能接着做完
+- k3s 1.37（在 Docker 里运行，自带的网络策略组件）：未声明的应用间、节点、API、局域网和外网访问，从应用的第一条指令起就全部失败；去掉启动前的检查，测试会报错
+- 没有 overlay 的应用可以用用户命名空间，写出的文件仍属于当前用户
+- overlay 由另一个 Pod 挂载再传给应用，Pod 删除后不留下挂载
 - overlay 挂载不能做 ID 映射，同环境下 tmpfs 可以
 
 尚未验证：
 
 - NTFS 上能否可靠地用 ctime 发现改动，能否原子交换
 - OneDrive 客户端对"改名到位"的反应
-- k3s 1.36 自带的 containerd 是否完整支持镜像卷
+- 直接装在系统里的 k3s（只测过在 Docker 里运行的）
+- k3s 自带的 containerd 是否完整支持镜像卷
 - Pod 安全标准的 `restricted` 级别是否允许镜像卷
 - 先映射 overlay 的各层再叠加，能否让 `cow`/`propose` 也用上用户命名空间
 - gVisor 与 overlay 卷配合是否正常
@@ -370,7 +396,7 @@ maze adopt <旧数据> <app>              把旧数据交给另一个应用
 | 步骤 | 内容 | 完成标准 |
 |---|---|---|
 | 1. 文件层 ✅ | overlay + 清单 + Docker，实现 run / diff / submit / undo / rm / attic | 主人和两个应用同时改同一 HomeDir，不丢任何一方的改动，冲突全部标出，撤销正确；卸载、归档、恢复后数据逐字节一致；应用内看不到未声明的路径 |
-| 2. k3s | `maze` 把 App 翻译成 Pod 和 NetworkPolicy | 未声明的应用间访问和外网访问均失败 |
+| 2. k3s ✅ | `maze` 把 App 翻译成 Pod 和 NetworkPolicy | 未声明的应用间访问和外网访问均失败 |
 | 3. 转发器 | 双向 localhost 转发 | 未修改的应用可用 `127.0.0.1` 连到声明的服务 |
 | 4. 自动化 | CSI 驱动和控制器 | 删除 App 对象后 AppState 仍在；冒名应用挂载被拒 |
 | 5. 临时授权 | `/run/grants` | 运行中只增加所选的那个文件 |

@@ -14,8 +14,11 @@ import (
 	"testing"
 
 	"maze/internal/fsx"
+	"maze/internal/layer"
 	"maze/internal/spec"
 	"maze/internal/store"
+
+	"golang.org/x/sys/unix"
 )
 
 // Dir 在项目的 .test-tmp 下建临时目录。/tmp 往往是 tmpfs，而这里要测的是真实分区。
@@ -36,6 +39,81 @@ func Dir(t testing.TB) string {
 		}
 	})
 	return d
+}
+
+// Far 在另一个分区上建临时目录，找不到这样的分区就跳过测试。
+func Far(t testing.TB) string {
+	t.Helper()
+	here, there := unix.Stat_t{}, unix.Stat_t{}
+	Must(t, unix.Stat(".", &here))
+	for _, base := range []string{os.Getenv("MAZE_TEST_FAR"), "/dev/shm", os.TempDir()} {
+		if base == "" || unix.Stat(base, &there) != nil || here.Dev == there.Dev {
+			continue
+		}
+		if ok, err := fsx.CanBeUpper(base); err != nil || !ok {
+			continue
+		}
+		d, err := os.MkdirTemp(base, "maze-t-")
+		if err != nil {
+			continue
+		}
+		t.Cleanup(func() {
+			if err := fsx.RemoveTree(base, filepath.Base(d)); err != nil {
+				t.Errorf("清理测试目录失败：%v", err)
+			}
+		})
+		return d
+	}
+	t.Skip("没有第二个可用的分区。用 MAZE_TEST_FAR 指定一个")
+	return ""
+}
+
+// StoreWithDocs 建一个目录 docs，far 为真时它在另一个分区上。yaml 里的 DOCS 换成它的路径。
+func StoreWithDocs(t testing.TB, far bool, yaml string) (s *store.Store, docs string) {
+	t.Helper()
+	if !far {
+		s = Store(t, strings.ReplaceAll(yaml, "DOCS", "Docs"), "Docs")
+		return s, filepath.Join(s.Root, "Docs")
+	}
+	dir := Far(t)
+	docs = filepath.Join(dir, "Docs")
+	Must(t, os.Mkdir(docs, 0o755))
+	s = Store(t, "")
+	Must(t, s.AddStorage("far", dir))
+	Must(t, Apply(s, strings.ReplaceAll(yaml, "DOCS", docs)))
+	return s, docs
+}
+
+// Place 返回应用对 docs 的改动层。
+func Place(t testing.TB, s *store.Store, app, docs string) *layer.Layer {
+	t.Helper()
+	l, err := layer.Place(s, app, "docs", "", docs)
+	Must(t, err)
+	return l
+}
+
+type crash struct{}
+
+// CrashAt 执行 fn，在第 n 个检查点模拟进程被杀，返回是否真的走到了那里。
+func CrashAt(t testing.TB, s *store.Store, n int, fn func() error) (crashed bool) {
+	t.Helper()
+	i := 0
+	s.Checkpoint = func(string) {
+		if i++; i == n {
+			panic(crash{})
+		}
+	}
+	defer func() {
+		s.Checkpoint = func(string) {}
+		if x := recover(); x != nil {
+			if _, ok := x.(crash); !ok {
+				panic(x)
+			}
+			crashed = true
+		}
+	}()
+	Must(t, fn())
+	return false
 }
 
 func exists(p string) bool { _, err := os.Lstat(p); return err == nil }
@@ -80,6 +158,9 @@ func Apply(s *store.Store, yaml string) error {
 	}
 	return nil
 }
+
+// UID 返回文件的所有者。
+func UID(st os.FileInfo) uint32 { return st.Sys().(*syscall.Stat_t).Uid }
 
 func Write(t testing.TB, path, data string) {
 	t.Helper()

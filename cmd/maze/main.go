@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"maze/internal/life"
 	"maze/internal/merge"
 	"maze/internal/runtime"
+	"maze/internal/spec"
 	"maze/internal/store"
 
 	"golang.org/x/term"
@@ -25,8 +27,11 @@ const usage = `用法：maze [--root 目录] <命令>        （也可以用环�
 
   init <目录>                            初始化一个目录，之后它相当于 $HOME
   storage add <名字> <目录>              登记另一个分区上的目录
+  runtime [docker|k3s <kubeconfig>]      查看或选择用什么运行应用
+                                         原来的 k3s 已经不在时加 --force
   apply -f <文件> [--adopt]              创建或更新 HomeDir、App、MazePolicy
   run <应用> [-- 命令...]                运行应用
+  stop <应用>                            停止应用
   diff <应用>                            查看应用还没提交的改动
   submit <应用>                          提交改动
   discard <应用> <目录>                  放弃对某个目录的改动（移到回收站）
@@ -61,7 +66,7 @@ type args struct {
 // parse 允许选项出现在任意位置，不认识的选项报错。
 func parse(in []string) (*args, error) {
 	a := &args{flags: map[string]string{}}
-	bools := []string{"--adopt", "--approve", "--reject", "--skip-changed", "--keep", "--archive", "--discard", "--apply"}
+	bools := []string{"--adopt", "--approve", "--reject", "--skip-changed", "--keep", "--archive", "--discard", "--apply", "--force"}
 	for i := 0; i < len(in); i++ {
 		switch x := in[i]; {
 		case x == "--":
@@ -145,7 +150,7 @@ func run(argv []string) (int, error) {
 		return cmdRun(s, a, func() { unlock(); unlock = func() {} })
 	}
 	cmds := map[string]func(*store.Store, *args) error{
-		"storage": cmdStorage, "apply": cmdApply, "diff": cmdDiff, "submit": cmdSubmit, "discard": cmdDiscard,
+		"storage": cmdStorage, "runtime": cmdRuntime, "stop": cmdStop, "apply": cmdApply, "diff": cmdDiff, "submit": cmdSubmit, "discard": cmdDiscard,
 		"review": cmdReview, "undo": cmdUndo, "rm": cmdRm, "state": cmdState, "attic": cmdEntries, "trash": cmdEntries,
 		"search": cmdSearch, "gc": cmdGC,
 	}
@@ -158,13 +163,17 @@ func run(argv []string) (int, error) {
 
 // exclusive 确认应用没在运行，并在操作期间阻止它启动。
 func exclusive(s *store.Store, app string) (func(), error) {
+	rt, _, err := runtime.Load(s)
+	if err != nil {
+		return nil, err
+	}
 	un, err := s.LockApp(app)
 	if err != nil {
 		return nil, err
 	}
-	on, err := runtime.Running(s, app)
+	on, err := rt.Running(app)
 	if err == nil && on {
-		err = fmt.Errorf("%s 的容器还在运行，请先退出它（docker stop %s）", app, runtime.ContainerName(s, app))
+		err = fmt.Errorf("%s 还在运行，请先退出它，或者 maze stop %s", app, app)
 	}
 	if err != nil {
 		un()
@@ -173,11 +182,106 @@ func exclusive(s *store.Store, app string) (func(), error) {
 	return un, nil
 }
 
+func cmdRuntime(s *store.Store, a *args) error {
+	old, conf, err := runtime.Load(s)
+	if err != nil {
+		return err
+	}
+	if len(a.pos) == 1 {
+		say("%s %s", conf.Kind, conf.Kubeconfig)
+		return nil
+	}
+	next := &runtime.Config{Kind: a.pos[1]}
+	if next.Kind == "k3s" {
+		f, err := a.arg(2, "kubeconfig 文件")
+		if err != nil {
+			return err
+		}
+		if next.Kubeconfig, err = filepath.Abs(f); err != nil {
+			return err
+		}
+	}
+	rt, err := runtime.New(s, next)
+	if err != nil {
+		return err
+	}
+	if k, ok := rt.(*runtime.K3s); ok {
+		if err := k.Verify(); err != nil {
+			return err
+		}
+	}
+	apps, err := s.Names("App")
+	if err != nil {
+		return err
+	}
+	if !a.has("--force") {
+		with, err := s.AppsWithData()
+		if err != nil {
+			return err
+		}
+		// 换了运行方式就看不到原来那边还在运行的应用了，所以要先确认都已停止
+		for _, app := range append(with, apps...) {
+			un, err := exclusive(s, app)
+			if err != nil {
+				return err
+			}
+			un()
+		}
+	}
+	for _, app := range apps {
+		o, err := s.App(app)
+		if err != nil {
+			return err
+		}
+		notes, err := rt.Check(o)
+		if err != nil {
+			return fmt.Errorf("App/%s：%w", app, err)
+		}
+		for _, n := range notes {
+			say("注意：%s：%s", app, n)
+		}
+	}
+	if *conf != *next && !a.has("--force") {
+		if err := old.Leave(); err != nil {
+			return err
+		}
+	}
+	if err := runtime.Save(s, next); err != nil {
+		return err
+	}
+	say("已改用 %s", next.Kind)
+	return syncNetwork(rt)
+}
+
+func cmdStop(s *store.Store, a *args) error {
+	app, err := a.arg(1, "应用")
+	if err != nil {
+		return err
+	}
+	if err := spec.CheckName(app); err != nil {
+		return err
+	}
+	rt, _, err := runtime.Load(s)
+	if err != nil {
+		return err
+	}
+	return rt.Stop(app)
+}
+
 func cmdStorage(s *store.Store, a *args) error {
 	if len(a.pos) != 4 || a.pos[1] != "add" {
 		return errors.New("用法：maze storage add <名字> <目录>")
 	}
-	return s.AddStorage(a.pos[2], a.pos[3])
+	if err := s.AddStorage(a.pos[2], a.pos[3]); err != nil {
+		return err
+	}
+	ok, err := s.CanBeUpper(a.pos[3])
+	if err == nil && !ok {
+		say("已登记。注意：这个分区的文件系统不能存放应用的改动，它们会放在 %s", s.Pool)
+	} else if err == nil {
+		say("已登记。应用对这个分区上的目录的改动，会放在 %s/.maze", strings.TrimSuffix(a.pos[3], "/"))
+	}
+	return err
 }
 
 func cmdApply(s *store.Store, a *args) error {
@@ -197,7 +301,16 @@ func cmdApply(s *store.Store, a *args) error {
 	if err != nil {
 		return err
 	}
+	rt, _, err := runtime.Load(s)
+	if err != nil {
+		return err
+	}
 	for _, o := range objs {
+		if app, ok := o.Spec.(*spec.App); ok {
+			if _, err := rt.Check(app); err != nil {
+				return fmt.Errorf("App/%s：%w", o.Metadata.Name, err)
+			}
+		}
 		notes, err := s.Apply(o, a.has("--adopt"))
 		if err != nil {
 			return err
@@ -206,6 +319,25 @@ func cmdApply(s *store.Store, a *args) error {
 		for _, n := range notes {
 			say("  注意：%s", n)
 		}
+	}
+	for _, o := range objs { // 全部保存之后再提醒：连接的对方可能写在后面
+		if app, ok := o.Spec.(*spec.App); ok {
+			notes, err := rt.Check(app)
+			if err != nil {
+				return err
+			}
+			for _, n := range notes {
+				say("注意：%s：%s", o.Metadata.Name, n)
+			}
+		}
+	}
+	return syncNetwork(rt)
+}
+
+// syncNetwork 让新的声明对正在运行的应用也生效。
+func syncNetwork(rt runtime.Runtime) error {
+	if err := rt.Sync(); err != nil {
+		return fmt.Errorf("声明已保存，但网络权限还是旧的，请重试：%w", err)
 	}
 	return nil
 }
@@ -238,6 +370,10 @@ func cmdRun(s *store.Store, a *args, unlock func()) (int, error) {
 	if err := s.SaveMeta(app, meta); err != nil {
 		return 1, err
 	}
+	rt, _, err := runtime.Load(s)
+	if err != nil {
+		return 1, err
+	}
 	mounts, notes, err := runtime.Prepare(s, app)
 	if err != nil {
 		return 1, err
@@ -246,13 +382,13 @@ func cmdRun(s *store.Store, a *args, unlock func()) (int, error) {
 		fmt.Fprintln(os.Stderr, "注意："+n)
 	}
 	tty := term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
-	cmd, err := runtime.Command(s, app, mounts, a.rest, tty)
+	run, err := rt.Start(app, mounts, a.rest, tty)
 	if err != nil {
 		return 1, err
 	}
 	unlock()
 	start := time.Now()
-	code, err := runtime.Run(cmd)
+	code, err := run()
 	if err != nil {
 		return 1, err
 	}
@@ -314,7 +450,7 @@ func cmdDiff(s *store.Store, a *args) error {
 }
 
 func layers(s *store.Store, app, dir string) ([]*layer.Layer, error) {
-	ls, err := layer.All(s.AppDir(app))
+	ls, err := layer.All(s, app)
 	return slices.DeleteFunc(ls, func(l *layer.Layer) bool { return dir != "" && l.Dir != dir }), err
 }
 
@@ -408,7 +544,7 @@ func cmdDiscard(s *store.Store, a *args) error {
 	if e == nil {
 		say("没有改动可以放弃")
 	} else {
-		say("已移到回收站：%s", e.Path)
+		say("已移到回收站：%s", places(e))
 	}
 	return nil
 }
@@ -465,7 +601,7 @@ func cmdReview(s *store.Store, a *args) error {
 			say("  冲突：%s", st.Conflict)
 		}
 		if it.IsWrite() && it.Target == "" {
-			dir := r.Payload(s, n)
+			dir := r.Payload(n)
 			i := strings.LastIndexByte(dir, '/')
 			printDiff(root, string(it.Path), dir[:i], dir[i+1:])
 		}
@@ -556,13 +692,30 @@ func cmdRm(s *store.Store, a *args) error {
 	}
 	switch {
 	case e != nil:
-		say("已卸载 %s，数据移到 %s", app, e.Path)
+		say("已卸载 %s，数据移到 %s", app, places(e))
 	case meta != nil:
 		say("已卸载 %s，数据保留", app)
 	default:
 		say("已卸载 %s", app)
 	}
-	return nil
+	rt, _, err := runtime.Load(s)
+	if err != nil {
+		return err
+	}
+	return syncNetwork(rt)
+}
+
+// places 列出一个条目的全部位置：别的分区上的改动归档在那个分区。
+// 主目录分区上如果只有 manifest.json，就不用列。
+func places(e *life.Entry) string {
+	var out []string
+	if n, _, _ := life.Size(e.Path); n > 1 || len(e.Others) == 0 {
+		out = append(out, e.Path)
+	}
+	for _, p := range e.Others {
+		out = append(out, p.Dir)
+	}
+	return strings.Join(out, " 和 ")
 }
 
 func human(n int64) string {

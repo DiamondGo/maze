@@ -48,12 +48,13 @@ type App struct {
 	Cache   []string          `json:"cache,omitempty"`
 	State   State             `json:"state,omitzero"`
 	Limits  Limits            `json:"limits,omitzero"`
-	// 以下字段原型还不支持
-	Internet string    `json:"internet,omitempty"`
+	// 以下三项只在 k3s 上有效。没有声明的访问一律禁止
+	Internet string    `json:"internet,omitempty"` // none（默认）或 any
 	Listen   []int     `json:"listen,omitempty"`
 	Connect  []Connect `json:"connect,omitempty"`
-	Devices  []string  `json:"devices,omitempty"`
-	Sandbox  string    `json:"sandbox,omitempty"`
+	// 以下字段原型还不支持
+	Devices []string `json:"devices,omitempty"`
+	Sandbox string   `json:"sandbox,omitempty"`
 }
 
 type State struct {
@@ -259,7 +260,41 @@ func (a *App) check() error {
 			return err
 		}
 	}
-	// 沙箱和设备不能"声明了却没生效"，直接拒绝。网络默认就是关的，只需提醒。
+	if _, err := Bytes(a.Limits.Memory); err != nil {
+		return fmt.Errorf("limits.memory：%w", err)
+	}
+	if a.Limits.CPUs < 0 || a.Limits.Pids < 0 {
+		return fmt.Errorf("limits 不能是负数")
+	}
+	if !slices.Contains([]string{"", "none", "any"}, a.Internet) {
+		return fmt.Errorf("internet 只能是 none 或 any")
+	}
+	port := func(p int) error {
+		if p < 1 || p > 65535 {
+			return fmt.Errorf("端口 %d 不合法", p)
+		}
+		return nil
+	}
+	for i, p := range a.Listen {
+		if err := port(p); err != nil {
+			return err
+		}
+		if slices.Contains(a.Listen[:i], p) {
+			return fmt.Errorf("listen 里的端口 %d 重复了", p)
+		}
+	}
+	for _, c := range a.Connect {
+		if err := CheckName(c.App); err != nil {
+			return fmt.Errorf("connect：%w", err)
+		}
+		if err := port(c.Port); err != nil {
+			return err
+		}
+		if c.As != 0 {
+			return fmt.Errorf("原型还不支持 connect 的 as")
+		}
+	}
+	// 沙箱和设备不能"声明了却没生效"，直接拒绝。
 	if len(a.Devices) > 0 {
 		return fmt.Errorf("原型还不支持 devices")
 	}
@@ -269,12 +304,26 @@ func (a *App) check() error {
 	return a.State.Retention.check("retention")
 }
 
-// Warnings 列出已接受但还不生效的字段。
-func (a *App) Warnings() (out []string) {
-	if (a.Internet != "" && a.Internet != "none") || len(a.Listen) > 0 || len(a.Connect) > 0 {
-		out = append(out, "internet / listen / connect 在原型中还不生效，应用没有任何网络")
+var sizeRE = regexp.MustCompile(`^([0-9]{1,12})([kmgt]?)(i?b?)$`)
+
+// Bytes 解析 512m、2g、2Gi 等大小，单位都按 1024 进制。空字符串返回 0。
+func Bytes(s string) (int64, error) {
+	if s == "" {
+		return 0, nil
 	}
-	return
+	m := sizeRE.FindStringSubmatch(strings.ToLower(s))
+	if m == nil {
+		return 0, fmt.Errorf("大小 %q 应写成 512m、2g 等", s)
+	}
+	n, _ := strconv.ParseInt(m[1], 10, 64) // 最多 12 位，不会溢出
+	shift := 0
+	if m[2] != "" {
+		shift = 10 * (1 + strings.Index("kmgt", m[2]))
+	}
+	if n > 1<<50>>shift || n<<shift < 6<<20 { // 6 MB 是 docker 的下限，也能挡住漏写单位
+		return 0, fmt.Errorf("大小 %q 太大或太小，至少 6m", s)
+	}
+	return n << shift, nil
 }
 
 // Verdict 返回 app 改动 path 时适用的规则，没有匹配时为 review。

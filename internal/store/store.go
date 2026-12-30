@@ -23,6 +23,9 @@ type Store struct {
 	Pool string // <Root>/.maze
 	Now  func() time.Time
 
+	// CanBeUpper 判断一个分区能否存放改动层，测试时可以替换。
+	CanBeUpper func(dir string) (bool, error)
+
 	// Checkpoint 供测试在合并的每一步之间注入崩溃或并发修改。
 	Checkpoint func(step string)
 }
@@ -49,8 +52,8 @@ func Init(root string) (*Store, error) {
 	if home, _ = filepath.EvalSymlinks(home); root == home && os.Getenv("MAZE_ALLOW_REAL_HOME") == "" {
 		return nil, errors.New("原型阶段不使用真实的用户目录，请指定一个测试目录")
 	}
-	if err := os.MkdirAll(filepath.Join(root, ".maze"), 0o700); err != nil {
-		return nil, err
+	if _, err := os.Lstat(filepath.Join(root, ".maze", ownerFile)); err == nil {
+		return nil, fmt.Errorf("%s 已经是另一套 maze 的 storage", root)
 	}
 	for _, d := range []string{"objects/HomeDir", "objects/App", "objects/MazePolicy", "apps", "attic", "trash", "undo", "crs", "locks"} {
 		if err := os.MkdirAll(filepath.Join(root, ".maze", d), 0o700); err != nil {
@@ -65,7 +68,7 @@ func Open(root string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{Root: root, Pool: filepath.Join(root, ".maze"), Now: time.Now, Checkpoint: func(string) {}}
+	s := &Store{Root: root, Pool: filepath.Join(root, ".maze"), Now: time.Now, CanBeUpper: fsx.CanBeUpper, Checkpoint: func(string) {}}
 	if _, err := os.Stat(filepath.Join(s.Pool, "objects")); err != nil {
 		return nil, fmt.Errorf("%s 还没有初始化，先运行 maze init %s", root, root)
 	}
@@ -80,11 +83,12 @@ func realDir(p string) (string, error) {
 	return p, err
 }
 
-// Stamp 生成按时间排序的唯一编号。
+// Stamp 生成按时间排序的唯一编号，例如 20260102-150405-1f3a-b6bd。平时只写最后四位就够了；
+// 但只有四位的话，同一秒内的两次提交有可能重号，所以前面还有四位。
 func (s *Store) Stamp() string {
-	b := make([]byte, 2)
+	b := make([]byte, 4)
 	rand.Read(b)
-	return s.Now().Format("20060102-150405") + fmt.Sprintf("-%x", b)
+	return s.Now().Format("20060102-150405") + fmt.Sprintf("-%x-%x", b[:2], b[2:])
 }
 
 // ---------- 锁 ----------
@@ -123,7 +127,14 @@ func (s *Store) storages() (map[string]string, error) {
 	return m, err
 }
 
-// AddStorage 登记另一个分区上的目录。
+// ownerFile 记录一个 storage 的 .maze 归哪套 maze 使用。
+const ownerFile = "owner.json"
+
+type owner struct {
+	Root string `json:"root"`
+}
+
+// AddStorage 登记另一个分区上的目录。该分区上的改动层、提交、归档和撤销备份都放在它的 .maze 里。
 func (s *Store) AddStorage(name, path string) error {
 	if err := spec.CheckName(name); err != nil {
 		return err
@@ -132,27 +143,75 @@ func (s *Store) AddStorage(name, path string) error {
 	if err != nil {
 		return err
 	}
+	pool := filepath.Join(path, ".maze")
+	if pool == s.Pool {
+		return fmt.Errorf("%s 就是主目录，不用登记", path)
+	}
 	m, err := s.storages()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Join(path, ".maze", "undo"), 0o700); err != nil {
+	for n, p := range m {
+		if n == name && p != path {
+			return fmt.Errorf("%s 已经登记为 %s。换掉它，那里的数据就找不到了", n, p)
+		}
+		if n != name && p == path {
+			return fmt.Errorf("%s 已经登记过，名字是 %s", path, n)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(pool, "objects")); err == nil {
+		return fmt.Errorf("%s 是另一套 maze 的主目录", path)
+	}
+	// 两套 maze 共用一个 .maze，同名应用就会看到对方的数据，恢复中断的合并时也会互相干扰
+	var o owner
+	if ok, err := fsx.ReadJSON(filepath.Join(pool, ownerFile), &o); err != nil {
+		return err
+	} else if ok && o.Root != s.Root {
+		return fmt.Errorf("%s 正由 %s 使用。如果那套 maze 已经不要了，先删掉 %s", path, o.Root, filepath.Join(pool, ownerFile))
+	}
+	names, err := s.Names("HomeDir")
+	if err != nil {
+		return err
+	}
+	for _, n := range names {
+		p, err := s.HomeDirPath(n)
+		if err != nil {
+			return err
+		}
+		if Inside(pool, p) || Inside(p, pool) {
+			return fmt.Errorf("%s 在 HomeDir/%s 里面，挂载它的应用会看到 maze 的数据", pool, n)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(pool, "undo"), 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(pool, 0o700); err != nil {
+		return err
+	}
+	if err := fsx.WriteJSON(filepath.Join(pool, ownerFile), owner{s.Root}); err != nil {
 		return err
 	}
 	m[name] = path
 	return fsx.WriteJSON(filepath.Join(s.Pool, "storages.json"), m)
 }
 
+// Pools 返回全部 .maze，主目录的在最前面。有分区没挂载时报错，而不是跳过：
+// 跳过的话，那里的改动会像不存在一样，卸载应用时就丢下了。
 func (s *Store) Pools() ([]string, error) {
 	m, err := s.storages()
+	if err != nil {
+		return nil, err
+	}
 	out := []string{s.Pool}
-	for _, p := range m {
-		if q := filepath.Join(p, ".maze"); q != s.Pool {
-			out = append(out, q)
+	for n, p := range m {
+		q := filepath.Join(p, ".maze")
+		if _, err := os.Stat(filepath.Join(q, ownerFile)); err != nil {
+			return nil, fmt.Errorf("storage %s（%s）不可用，分区可能没有挂载：%w", n, p, err)
 		}
+		out = append(out, q)
 	}
 	slices.Sort(out[1:])
-	return out, err
+	return out, nil
 }
 
 // PoolFor 返回 path 所在分区的 .maze。合并要靠同分区改名才能做到原子。
@@ -171,6 +230,19 @@ func (s *Store) PoolFor(path string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("%s 在另一个分区上，先运行 maze storage add <名字> <该分区上的目录>", path)
+}
+
+// LayerPool 返回 path 的改动层应放在哪个 .maze：和 path 同一个分区。
+// NTFS 之类的分区不能存放改动层，这时放在主目录的分区。
+func (s *Store) LayerPool(path string) (string, error) {
+	p, err := s.PoolFor(path)
+	if err != nil {
+		return "", err
+	}
+	if ok, err := s.CanBeUpper(p); err != nil || !ok {
+		return s.Pool, err
+	}
+	return p, nil
 }
 
 // Purge 真正删除。只允许删 .maze 里指定的几类目录之下的内容。
@@ -232,7 +304,7 @@ func (s *Store) HomeDir(name string) (*spec.HomeDir, error) {
 }
 
 func (s *Store) Names(kind string) ([]string, error) {
-	m, err := filepath.Glob(filepath.Join(s.Pool, "objects", kind, "*.yaml"))
+	m, err := fsx.Glob(filepath.Join(s.Pool, "objects", kind), "*.yaml")
 	for i, p := range m {
 		m[i] = strings.TrimSuffix(filepath.Base(p), ".yaml")
 	}
@@ -365,7 +437,7 @@ func (s *Store) applyApp(name string, a *spec.App, adopt bool) (notes []string, 
 	}
 	meta, err := s.Meta(name)
 	if err != nil || meta == nil {
-		return a.Warnings(), err
+		return nil, err
 	}
 	src := spec.ImageSource(a.Image)
 	if meta.Source != src && !adopt {
@@ -375,7 +447,7 @@ func (s *Store) applyApp(name string, a *spec.App, adopt bool) (notes []string, 
 		notes = append(notes, fmt.Sprintf("接回了 %s 的旧数据（最后使用：%s）", name, When(meta.LastRun)))
 	}
 	meta.Source, meta.Image, meta.Phase, meta.IdleSince, meta.Retention = src, a.Image, "Active", time.Time{}, a.State.Retention
-	return append(notes, a.Warnings()...), s.SaveMeta(name, meta)
+	return notes, s.SaveMeta(name, meta)
 }
 
 func (s *Store) checkSoleWriter(app, dir string) error {
@@ -432,6 +504,7 @@ func (s *Store) Policy(over spec.Policy) (spec.Policy, error) {
 
 // ---------- 应用数据 ----------
 
+// AppDir 是应用自己的数据，在主目录的分区。改动层可能在别的分区，见 layer.All。
 func (s *Store) AppDir(app string) string { return filepath.Join(s.Pool, "apps", app) }
 
 // Meta 在没有数据时返回 nil。
@@ -456,7 +529,7 @@ func (s *Store) SaveMeta(app string, m *AppMeta) error {
 
 // AppsWithData 列出有数据的应用，包括已卸载的。
 func (s *Store) AppsWithData() ([]string, error) {
-	m, err := filepath.Glob(filepath.Join(s.Pool, "apps", "*", "meta.json"))
+	m, err := fsx.Glob(s.Pool, "apps/*/meta.json")
 	for i, p := range m {
 		m[i] = filepath.Base(filepath.Dir(p))
 	}

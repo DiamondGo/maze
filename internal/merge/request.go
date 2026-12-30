@@ -43,6 +43,7 @@ type Request struct {
 	Reasons []string        `json:"reasons"` // 需要人工确认的原因，空表示可以自动合并
 	Markers layer.Markers   `json:"markers"`
 	Outcome []layer.Settled `json:"outcome,omitempty"`
+	path    string          // <分区>/.maze/crs/<ID>，和改动层在同一个分区
 }
 
 // Item 是其中一个改动。第 n 个的内容存放在 files/<n>。
@@ -53,30 +54,31 @@ type Item struct {
 	BaseSHA256 string   `json:"baseSha256,omitempty"`
 }
 
-func crDir(s *store.Store, id string) string { return filepath.Join(s.Pool, "crs", id) }
-
 // Payload 返回第 n 个改动的内容文件。
-func (r *Request) Payload(s *store.Store, n int) string {
-	return filepath.Join(crDir(s, r.ID), "files", fmt.Sprint(n))
-}
+func (r *Request) Payload(n int) string { return filepath.Join(r.path, "files", fmt.Sprint(n)) }
 
-func (r *Request) save(s *store.Store) error {
-	return fsx.WriteJSON(filepath.Join(crDir(s, r.ID), "cr.json"), r)
-}
+func (r *Request) save() error { return fsx.WriteJSON(filepath.Join(r.path, "cr.json"), r) }
 
 func List(s *store.Store) ([]*Request, error) {
-	m, err := filepath.Glob(filepath.Join(s.Pool, "crs", "[0-9]*", "cr.json"))
+	pools, err := s.Pools()
 	if err != nil {
 		return nil, err
 	}
 	var out []*Request
-	for _, p := range m {
-		r := &Request{}
-		if _, err := fsx.ReadJSON(p, r); err != nil {
+	for _, pool := range pools {
+		m, err := fsx.Glob(pool, "crs/[0-9]*/cr.json")
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		for _, p := range m {
+			r := &Request{path: filepath.Dir(p)}
+			if _, err := fsx.ReadJSON(p, r); err != nil {
+				return nil, err
+			}
+			out = append(out, r)
+		}
 	}
+	slices.SortFunc(out, func(a, b *Request) int { return strings.Compare(a.ID, b.ID) })
 	return out, nil
 }
 
@@ -228,11 +230,12 @@ func Submit(s *store.Store, app string, l *layer.Layer) (*Request, error) {
 	} else if !ok {
 		return nil, fmt.Errorf("%s 所在分区不支持原子交换，原型还不能往这里合并", root)
 	}
-	if err := checkSpace(s.Pool, need); err != nil {
+	if err := checkSpace(l.Pool, need); err != nil {
 		return nil, err
 	}
 
-	tmp := filepath.Join(s.Pool, "crs", ".tmp-"+r.ID)
+	r.path = filepath.Join(l.Pool, "crs", r.ID)
+	tmp := filepath.Join(l.Pool, "crs", ".tmp-"+r.ID)
 	if err := os.MkdirAll(filepath.Join(tmp, "files"), 0o700); err != nil {
 		return nil, err
 	}
@@ -248,7 +251,7 @@ func Submit(s *store.Store, app string, l *layer.Layer) (*Request, error) {
 	if err := fsx.WriteJSON(filepath.Join(tmp, "cr.json"), r); err != nil {
 		return nil, err
 	}
-	return r, os.Rename(tmp, crDir(s, r.ID))
+	return r, os.Rename(tmp, r.path)
 }
 
 func (r *Request) pack(s *store.Store, l *layer.Layer, root, tmp string, manual []string) error {
@@ -313,7 +316,7 @@ func checkSpace(dir string, need int64) error {
 }
 
 // Reject 不合并。应用的改动仍留在它自己的改动层里。
-func Reject(s *store.Store, r *Request) error { return s.Purge(crDir(s, r.ID)) }
+func Reject(s *store.Store, r *Request) error { return s.Purge(r.path) }
 
 // ---------- 判断冲突 ----------
 

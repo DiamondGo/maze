@@ -7,7 +7,7 @@ English | [简体中文](README.zh-CN.md)
 Run each application in its own container with a home directory that contains only the folders you gave it. When an app changes your files, the changes stay with the app until you accept them.
 
 > [!WARNING]
-> **This is an early prototype.** Only the first of five planned steps is done: the file layer, running on Docker. Commands, file formats and on-disk layout will change without a migration path. Use it on test directories only; it refuses to run on your real home directory. Do not rely on it yet to contain untrusted software.
+> **This is an early prototype.** Only the first two of five planned steps are done: the file layer, and running apps on k3s. Commands, file formats and on-disk layout will change without a migration path. Use it on test directories only; it refuses to run on your real home directory. Do not rely on it yet to contain untrusted software.
 
 ## What it does
 
@@ -48,6 +48,33 @@ bin/maze rm demo                          # uninstall, keep the data
 
 The last four characters of an id are enough. `bin/maze help` lists all commands. The program's messages are currently in Chinese only.
 
+### On k3s
+
+By default apps run on Docker and have no network. On k3s they can reach what they declare, and nothing else. For development, k3s itself can run in a Docker container, which needs no root and leaves the host's services alone:
+
+```sh
+hack/k3s.sh up $MAZE_ROOT                 # list every directory your apps use
+bin/maze runtime k3s .k3s/kubeconfig.yaml
+bin/maze run demo                         # the same commands as before
+hack/k3s.sh down                          # remove it again; your folders are not touched
+```
+
+That container is privileged, and `.k3s/kubeconfig.yaml` holds its admin credentials. The API listens on 127.0.0.1 only. k3s makes the kernel load the `br_netfilter` module, which stays loaded until you reboot.
+
+```yaml
+kind: App
+metadata: {name: web}
+spec:
+  image: example/web
+  listen: [8080]
+  connect: [{app: db, port: 5432}]        # reachable as db:5432, if db declares listen: [5432]
+  internet: none                          # or any: public addresses, not your LAN
+```
+
+An app does not start until its network isolation has been confirmed. If the cluster does not enforce network policies, it refuses to run.
+
+### Describing an app
+
 An app is described in YAML:
 
 ```yaml
@@ -67,14 +94,17 @@ See [examples/demo.yaml](examples/demo.yaml) for a complete file.
 | Step | | |
 |---|---|---|
 | 1 | File layer: run, diff, submit, review, undo, archive | Prototype works |
-| 2 | Run apps on k3s instead of Docker | Not started |
+| 2 | Run apps on k3s, with only the declared network access | Prototype works |
 | 3 | Reach declared services of other apps at `127.0.0.1` | Not started |
 | 4 | CSI driver and controller | Not started |
 | 5 | Grant a single file to a running app | Not started |
 
 Known limits:
 
-- Apps have no network at all.
+- On Docker, apps have no network at all. On k3s they connect by app name, not yet through `127.0.0.1`.
+- k3s has only been tested inside Docker, on a single node. Starting and cleaning up an app there takes about 3 seconds.
+- On k3s, a prompt that a program prints right at startup without a newline can be missed. Shells redraw theirs.
+- Every registered partition must be mounted, or all commands stop with an error.
 - GPUs and graphical apps are not supported.
 - There is no disk quota, so an app can fill the partition.
 - Containers share the host kernel, so a kernel exploit can escape them.
@@ -85,11 +115,13 @@ The full design and the reasons behind it are in [DESIGN.md](DESIGN.md) (Chinese
 ## Development
 
 ```sh
+make k3s-up                                              # optional; the k3s tests are skipped without it
 make test                                                # end-to-end tests need Docker and pull alpine
+make k3s-down
 go test ./internal/merge -run Random -seeds 500          # more randomized merge scenarios
 ```
 
-The merge tests crash the merge at every step, race it against edits by the folder's owner, and compare random edit sequences with an independent three-way merge model. Tests write to `.test-tmp/` in the repository rather than `/tmp`, so that they run on a real disk filesystem.
+The merge tests crash the merge at every step, race it against edits by the folder's owner, and compare random edit sequences with an independent three-way merge model. Tests write to `.test-tmp/` in the repository rather than `/tmp`, so that they run on a real disk filesystem. Tests with a second partition use `/dev/shm`, `/tmp` or `MAZE_TEST_FAR`.
 
 | Package | |
 |---|---|
@@ -99,7 +131,8 @@ The merge tests crash the merge at every step, race it against edits by the fold
 | `internal/layer` | What an app changed |
 | `internal/merge` | Submit, conflicts, atomic merge, crash recovery, undo |
 | `internal/life` | Uninstall, archive, trash, expiry |
-| `internal/runtime` | Docker arguments; the part k3s will replace |
+| `internal/runtime` | Running apps on Docker or k3s, network policies |
+| `cmd/maze-node` | The only privileged part on k3s: mounts overlays, checks isolation |
 
 ## License
 

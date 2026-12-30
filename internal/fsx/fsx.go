@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -385,6 +386,20 @@ func ClearOpaque(root, rel string) error {
 	return unix.Fremovexattr(fd, opaqueAttr)
 }
 
+// CanBeUpper 判断 dir 所在分区能否存放 overlay 的改动层。
+// 内核拒绝 FUSE（包括 ntfs-3g）和网络文件系统，所以只放行已知可用的几种。
+func CanBeUpper(dir string) (bool, error) {
+	var st unix.Statfs_t
+	if err := unix.Statfs(dir, &st); err != nil {
+		return false, &os.PathError{Op: "statfs", Path: dir, Err: err}
+	}
+	switch uint32(st.Type) {
+	case unix.EXT4_SUPER_MAGIC, unix.XFS_SUPER_MAGIC, unix.BTRFS_SUPER_MAGIC, unix.F2FS_SUPER_MAGIC, unix.TMPFS_MAGIC:
+		return true, nil
+	}
+	return false, nil
+}
+
 // SupportsExchange 检测 dir 所在分区能否原子交换文件（合并依赖它）。
 func SupportsExchange(dir string) (bool, error) {
 	t, err := os.MkdirTemp(dir, ".probe-")
@@ -405,6 +420,16 @@ func SupportsExchange(dir string) (bool, error) {
 }
 
 // ---------- 遍历和删除 ----------
+
+// Glob 在 root 下匹配 pattern，返回完整路径。root 里的 [ 和 * 按普通字符处理：
+// 直接用 filepath.Glob 时，这样的目录会什么都匹配不到，等于悄悄丢了数据。
+func Glob(root, pattern string) ([]string, error) {
+	m, err := fs.Glob(os.DirFS(root), pattern)
+	for i, p := range m {
+		m[i] = filepath.Join(root, p)
+	}
+	return m, err
+}
 
 // Scan 并发遍历，返回 {相对路径: 签名}，包含目录，不跟随链接。
 // 读不了的目录会报错而不是跳过，否则会漏报冲突。

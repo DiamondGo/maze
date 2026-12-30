@@ -1,11 +1,13 @@
 package life_test
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,17 +23,22 @@ func TestMain(m *testing.M) { tu.Main(m) }
 const objects = `
 kind: HomeDir
 metadata: {name: docs}
-spec: {path: Docs, accept: [{from: "*", merge: auto}]}
+spec: {path: DOCS, accept: [{from: "*", merge: auto}]}
 ---
 kind: App
 metadata: {name: abc}
-spec: {image: r/abc:1, mounts: [{dir: docs, mode: propose}]}
+spec: {image: r/abc:1, mounts: [{dir: docs, mode: propose, at: docs}]}
 `
 
 // setup 建一个有数据、有缓存、有未提交改动的应用。
 func setup(t *testing.T) (*store.Store, *layer.Layer) {
-	s := tu.Store(t, objects, "Docs")
-	docs := s.Root + "/Docs"
+	s, l, _ := setupAt(t, false)
+	return s, l
+}
+
+// setupAt 的 far 为真时，主人的目录在另一个分区上。
+func setupAt(t *testing.T, far bool) (*store.Store, *layer.Layer, string) {
+	s, docs := tu.StoreWithDocs(t, far, objects)
 	tu.Write(t, docs+"/keep", "1")
 	tu.Write(t, docs+"/gone", "1")
 	tu.Write(t, docs+"/dir/x", "1")
@@ -41,12 +48,12 @@ func setup(t *testing.T) (*store.Store, *layer.Layer) {
 	tu.Must(t, os.Chmod(s.AppDir("abc")+"/state/.config/abc/run.sh", 0o750))
 	tu.Must(t, os.Symlink("conf", s.AppDir("abc")+"/state/.config/abc/link"))
 	tu.Write(t, s.AppDir("abc")+"/cache/.cache/big", "cache")
-	l := layer.Of(s, "abc", "docs", "")
+	l := tu.Place(t, s, "abc", docs)
 	_, err := l.Prepare(docs)
 	tu.Must(t, err)
 	tu.Session(t, docs, l.Upper(), l.Work(), tu.Op{Who: "app", Do: "write", Path: "keep", Arg: "2"},
 		tu.Op{Who: "app", Do: "del", Path: "gone"}, tu.Op{Who: "app", Do: "del", Path: "dir"}, tu.Op{Who: "app", Do: "write", Path: "dir/z", Arg: "2"})
-	return s, l
+	return s, l, docs
 }
 
 func opsOf(t *testing.T, s *store.Store) []string {
@@ -74,10 +81,25 @@ func mtimes(t *testing.T, root string) map[string]time.Time {
 	return out
 }
 
-func TestArchiveRestoreIsExact(t *testing.T) {
-	t.Parallel()
+func both(t *testing.T, fn func(t *testing.T, far bool)) {
+	for _, far := range []bool{false, true} {
+		t.Run(fmt.Sprintf("far=%v", far), func(t *testing.T) { t.Parallel(); fn(t, far) })
+	}
+}
+
+func inode(t *testing.T, p string) uint64 {
+	t.Helper()
+	st, err := os.Stat(p)
+	tu.Must(t, err)
+	return st.Sys().(*syscall.Stat_t).Ino
+}
+
+func TestArchiveRestoreIsExact(t *testing.T) { both(t, archiveRestore) }
+
+func archiveRestore(t *testing.T, far bool) {
 	for _, where := range []string{life.Attic, life.Trash} {
-		s, _ := setup(t)
+		s, l, docs := setupAt(t, far)
+		ino := inode(t, l.Upper()+"/keep")
 		state := s.AppDir("abc") + "/state"
 		tree, times, ops := tu.Tree(t, state), mtimes(t, state), opsOf(t, s)
 		if len(ops) != 5 {
@@ -88,7 +110,20 @@ func TestArchiveRestoreIsExact(t *testing.T) {
 		if m, _ := s.Meta("abc"); m != nil {
 			t.Error("归档后不应还有应用数据")
 		}
-		if b, err := os.ReadFile(e.Path + "/unsubmitted/docs/deleted.txt"); err != nil || string(b) != "gone\n" {
+		at := e.Path
+		if far {
+			if len(e.Others) != 1 || !store.Inside(e.Others[0].Dir, filepath.Dir(docs)) {
+				t.Fatalf("改动应归档在它自己的分区：%v", e.Others)
+			}
+			at = e.Others[0].Dir
+		}
+		if inode(t, at+"/unsubmitted/docs/files/keep") != ino {
+			t.Error("归档应该是改名，不是复制")
+		}
+		if hits, _, err := life.Search(s, "keep"); err != nil || len(hits) != 1 {
+			t.Errorf("归档里应能搜到改动：%v %v", hits, err)
+		}
+		if b, err := os.ReadFile(at + "/unsubmitted/docs/deleted.txt"); err != nil || string(b) != "gone\n" {
 			t.Errorf("deleted.txt 是 %q（%v）", b, err)
 		}
 		if b, err := os.ReadFile(e.Path + "/state/.config/abc/conf"); err != nil || string(b) != "token=needle" {
@@ -106,38 +141,80 @@ func TestArchiveRestoreIsExact(t *testing.T) {
 		if got := opsOf(t, s); !reflect.DeepEqual(got, ops) {
 			t.Errorf("恢复后未提交的改动不同：%v", got)
 		}
-		tu.Must(t, tu.Apply(s, objects))
-		r, err := merge.Submit(s, "abc", layer.Of(s, "abc", "docs", ""))
+		tu.Must(t, tu.Apply(s, strings.ReplaceAll(objects, "DOCS", docs)))
+		r, err := merge.Submit(s, "abc", tu.Place(t, s, "abc", docs))
 		tu.Must(t, err)
 		_, err = merge.Merge(s, r, merge.None)
 		tu.Must(t, err)
-		if got := tu.Tree(t, s.Root+"/Docs"); !reflect.DeepEqual(got, map[string]string{"keep": "2", "dir/": "", "dir/z": "2"}) {
+		if got := tu.Tree(t, docs); !reflect.DeepEqual(got, map[string]string{"keep": "2", "dir/": "", "dir/z": "2"}) {
 			t.Errorf("恢复后再合并：%v", got)
 		}
 	}
 }
 
-func TestInterruptedArchiveResumes(t *testing.T) {
-	t.Parallel()
-	s, l := setup(t)
-	// 模拟归档做到一半被杀：state 已移走，改动层还没移
-	part := filepath.Join(s.Pool, "attic", "abc", ".partial")
-	tu.Must(t, os.MkdirAll(part, 0o700))
-	want := tu.Tree(t, s.AppDir("abc")+"/state")
-	tu.Must(t, os.Rename(s.AppDir("abc")+"/state", part+"/state"))
-	notes, err := life.Recover(s)
-	tu.Must(t, err)
-	es, err := life.Entries(s, life.Attic)
-	tu.Must(t, err)
-	if len(notes) != 1 || len(es) != 1 {
-		t.Fatalf("没有接着完成：%v %v", notes, es)
-	}
-	tu.Must(t, life.Unpack(s, es[0]))
-	if got := tu.Tree(t, s.AppDir("abc")+"/state"); !reflect.DeepEqual(got, want) {
-		t.Errorf("数据不全：%v", got)
-	}
-	if empty, _ := l.Empty(); empty {
-		t.Error("未提交的改动丢了")
+// 归档、丢弃在每一步被杀，下一条命令都会接着做完，数据一点不少。
+func TestCrashWhilePacking(t *testing.T) { both(t, crashWhilePacking) }
+
+func crashWhilePacking(t *testing.T, far bool) {
+	for _, act := range []string{"attic", "discard", "attic→trash"} {
+		steps := 0
+		for n := 1; ; n++ {
+			s, l, _ := setupAt(t, far)
+			state := s.AppDir("abc") + "/state"
+			tree, ops := tu.Tree(t, state), opsOf(t, s)
+			where := life.Trash
+			crashed := false
+			switch act {
+			case "attic":
+				where = life.Attic
+				crashed = tu.CrashAt(t, s, n, func() error { _, err := life.Remove(s, "abc", life.Attic); return err })
+			case "discard":
+				crashed = tu.CrashAt(t, s, n, func() error { _, err := life.Discard(s, "abc", []*layer.Layer{l}); return err })
+			default:
+				e, err := life.Remove(s, "abc", life.Attic)
+				tu.Must(t, err)
+				crashed = tu.CrashAt(t, s, n, func() error { return life.ToTrash(s, e) })
+			}
+			if !crashed {
+				break
+			}
+			steps++
+			_, err := life.Recover(s)
+			tu.Must(t, err)
+			if notes, err := life.Recover(s); err != nil || len(notes) > 0 {
+				t.Fatalf("%s 第 %d 步：再次恢复应当无事可做：%v %v", act, n, notes, err)
+			}
+			for _, w := range []string{life.Attic, life.Trash} {
+				es, err := life.Entries(s, w)
+				tu.Must(t, err)
+				if (w == where) != (len(es) == 1) {
+					t.Fatalf("%s 第 %d 步：%s 里有 %d 个条目", act, n, w, len(es))
+				}
+			}
+			if act == "discard" { // 应用自己的数据不能跟着被移走
+				if got := tu.Tree(t, state); !reflect.DeepEqual(got, tree) {
+					t.Fatalf("第 %d 步：丢弃改动时动了应用的数据：%q", n, got)
+				}
+				tu.Must(t, s.Purge(s.AppDir("abc"))) // 腾出位置，好恢复刚丢弃的改动
+			}
+			e, err := life.Find(s, where, "abc")
+			tu.Must(t, err)
+			if e.Files == 0 {
+				t.Errorf("%s 第 %d 步：条目没有记录文件数", act, n)
+			}
+			tu.Must(t, life.Unpack(s, e))
+			if act != "discard" {
+				if got := tu.Tree(t, state); !reflect.DeepEqual(got, tree) {
+					t.Fatalf("%s 第 %d 步：数据不全：%q", act, n, got)
+				}
+			}
+			if got := opsOf(t, s); !reflect.DeepEqual(got, ops) {
+				t.Fatalf("%s 第 %d 步：未提交的改动不全：%v", act, n, got)
+			}
+		}
+		if want := map[string]int{"attic": 7, "discard": 5, "attic→trash": 1}[act]; steps < want {
+			t.Errorf("%s 只有 %d 个检查点", act, steps)
+		}
 	}
 }
 
@@ -255,7 +332,7 @@ func TestSearchAndDiscard(t *testing.T) {
 
 func TestStoreGuards(t *testing.T) {
 	t.Parallel()
-	s := tu.Store(t, objects, "Docs/inner", "Other")
+	s := tu.Store(t, strings.ReplaceAll(objects, "DOCS", "Docs"), "Docs/inner", "Other")
 	for _, y := range []string{
 		"kind: HomeDir\nmetadata: {name: in}\nspec: {path: Docs/inner}",
 		"kind: HomeDir\nmetadata: {name: all}\nspec: {path: .}",

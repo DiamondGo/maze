@@ -20,19 +20,20 @@ import (
 var seeds = flag.Int("seeds", 150, "随机测试的种子数")
 
 // TestRandom 让主人和应用随机改同一个目录，每轮和一个独立的三方合并模型对照。
+// 单数种子把目录放在另一个分区上。
 //
 // 模型只看文件内容：每次写入的内容都不同，所以能追踪每个版本的去向。
 func TestRandom(t *testing.T) {
 	for seed := range *seeds {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
-			randomRun(t, rand.New(rand.NewPCG(uint64(seed), 7)))
+			randomRun(t, rand.New(rand.NewPCG(uint64(seed), 7)), seed%2 == 1)
 		})
 	}
 }
 
-func randomRun(t *testing.T, rnd *rand.Rand) {
-	e := setup(t)
+func randomRun(t *testing.T, rnd *rand.Rand, far bool) {
+	e := setupAt(t, far)
 	n := 0
 	fresh := func(who string) string { n++; return fmt.Sprintf("%s-%d", who, n) }
 	path := func() string {

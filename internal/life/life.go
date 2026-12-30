@@ -4,7 +4,9 @@
 //
 //	manifest.json  state/  unsubmitted/<目录>/{files/, deleted.txt, restore.json, ...}
 //
-// 全部操作都是同分区改名，不复制数据。只有 gc 清理到期的回收站，才会真正删除应用数据。
+// 全部操作都是同分区改名，不复制数据，所以别的分区上的改动层归档在它自己的分区：
+// 一个条目在每个有关的分区上各有一个同名目录，manifest.json 和 state 在主目录的分区。
+// 只有 gc 清理到期的回收站，才会真正删除应用数据。
 package life
 
 import (
@@ -14,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -25,9 +28,10 @@ import (
 )
 
 const (
-	Attic   = "attic"
-	Trash   = "trash"
-	partial = ".partial"
+	Attic    = "attic"
+	Trash    = "trash"
+	partial  = ".partial"
+	planFile = ".partial.json"
 )
 
 // Entry 是归档或回收站里的一个条目。
@@ -39,11 +43,39 @@ type Entry struct {
 	Trashed time.Time     `json:"trashed,omitzero"`
 	Files   int           `json:"files"`
 	Size    int64         `json:"size"`
-	Path    string        `json:"-"`
+	Path    string        `json:"-"` // 主目录分区上的目录
 	Where   string        `json:"-"`
+	Others  []Part        `json:"-"` // 其他分区上的目录
 }
 
+// Part 是条目在某个分区上的部分。
+type Part struct{ Pool, Dir string }
+
 func (e *Entry) ID() string { return filepath.Base(e.Path) }
+
+// parts 返回全部目录，主目录分区的排在最后：它带有 manifest.json，
+// 最后处理它，中断之后条目仍然列得出来，可以重做。
+func (e *Entry) parts(s *store.Store) []Part {
+	return append(slices.Clone(e.Others), Part{s.Pool, e.Path})
+}
+
+// locate 找出条目在其他分区上的目录。
+func (e *Entry) locate(s *store.Store) error {
+	pools, err := s.Pools()
+	if err != nil {
+		return err
+	}
+	e.Others = nil
+	for _, p := range pools[1:] {
+		dir := filepath.Join(p, e.Where, e.App, e.ID())
+		if _, err := os.Lstat(dir); err == nil {
+			e.Others = append(e.Others, Part{p, dir})
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
 
 type restoreInfo struct {
 	Deleted  []fsx.Path `json:"deleted"`
@@ -73,7 +105,21 @@ func Size(dir string) (n int, bytes int64, err error) {
 	return n, bytes, err
 }
 
-// Pack 把应用数据整体移到 attic 或 trash。中途被打断后重新执行会接着做。
+// plan 在移动任何数据之前写好。中断之后按它接着做，不用猜当时要做什么。
+type plan struct {
+	Entry
+	ID     string      `json:"id"`
+	Whole  bool        `json:"whole"` // 整个应用；否则只移走下面的改动层
+	Layers []planLayer `json:"layers"`
+	Moved  bool        `json:"moved"` // 数据已全部移好，只差清理和改名
+}
+
+type planLayer struct {
+	Pool string `json:"pool"`
+	Key  string `json:"key"`
+}
+
+// Pack 把应用数据整体移到 attic 或 trash。
 func Pack(s *store.Store, app, where, reason string) (*Entry, error) {
 	meta, err := s.Meta(app)
 	if err != nil {
@@ -82,37 +128,95 @@ func Pack(s *store.Store, app, where, reason string) (*Entry, error) {
 	if meta == nil {
 		return nil, fmt.Errorf("没有 %s 的数据", app)
 	}
-	src, tmp := s.AppDir(app), filepath.Join(s.Pool, where, app, partial)
-	if err := os.MkdirAll(filepath.Join(tmp, "unsubmitted"), 0o700); err != nil {
-		return nil, err
-	}
-	if err := move(filepath.Join(src, "state"), filepath.Join(tmp, "state")); err != nil {
-		return nil, err
-	}
-	layers, err := layer.All(src)
+	ls, err := layer.All(s, app)
 	if err != nil {
 		return nil, err
 	}
-	for _, l := range layers {
-		if err := packLayer(l, filepath.Join(tmp, "unsubmitted", filepath.Base(l.Base))); err != nil {
+	return start(s, where, &plan{Entry: Entry{App: app, Meta: *meta, Reason: reason}, Whole: true}, ls)
+}
+
+func start(s *store.Store, where string, p *plan, ls []*layer.Layer) (*Entry, error) {
+	p.ID, p.Packed = s.Stamp(), s.Now()
+	for _, l := range ls {
+		p.Layers = append(p.Layers, planLayer{l.Pool, filepath.Base(l.Base)})
+	}
+	dir := filepath.Join(s.Pool, where, p.App)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := fsx.WriteJSON(filepath.Join(dir, planFile), p); err != nil {
+		return nil, err
+	}
+	return resume(s, where, p)
+}
+
+// resume 执行计划。每一步都可以重复执行，所以中断后从头再来即可。
+func resume(s *store.Store, where string, p *plan) (*Entry, error) {
+	home := filepath.Join(s.Pool, where, p.App)
+	pools := []string{} // 除主目录分区以外，涉及到的分区
+	for _, l := range p.Layers {
+		if l.Pool != s.Pool && !slices.Contains(pools, l.Pool) {
+			pools = append(pools, l.Pool)
+		}
+	}
+	all := append(slices.Clone(pools), s.Pool)
+	if !p.Moved {
+		if err := os.MkdirAll(filepath.Join(home, partial, "unsubmitted"), 0o700); err != nil {
+			return nil, err
+		}
+		if p.Whole {
+			s.Checkpoint("pack-state")
+			if err := move(filepath.Join(s.AppDir(p.App), "state"), filepath.Join(home, partial, "state")); err != nil {
+				return nil, err
+			}
+		}
+		for _, l := range p.Layers {
+			s.Checkpoint("pack-layer")
+			if err := packLayer(s, layer.At(l.Pool, p.App, l.Key), filepath.Join(l.Pool, where, p.App, partial, "unsubmitted", l.Key)); err != nil {
+				return nil, err
+			}
+		}
+		p.Files, p.Size = 0, 0
+		for _, pool := range all {
+			n, size, err := Size(filepath.Join(pool, where, p.App, partial))
+			if err != nil {
+				return nil, err
+			}
+			p.Files, p.Size = p.Files+n, p.Size+size
+		}
+		if err := fsx.WriteJSON(filepath.Join(home, partial, "manifest.json"), p.Entry); err != nil {
+			return nil, err
+		}
+		p.Moved = true
+		if err := fsx.WriteJSON(filepath.Join(home, planFile), p); err != nil {
 			return nil, err
 		}
 	}
-	e := &Entry{App: app, Meta: *meta, Reason: reason, Packed: s.Now(), Where: where}
-	if e.Files, e.Size, err = Size(tmp); err != nil {
+	if p.Whole { // 此时只剩空目录、overlay 的 work、缓存和 meta.json
+		for _, pool := range all {
+			s.Checkpoint("pack-purge")
+			if err := s.Purge(filepath.Join(pool, "apps", p.App)); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, pool := range all { // 主目录的分区最后改名，之后条目才算存在
+		s.Checkpoint("pack-commit")
+		dir := filepath.Join(pool, where, p.App)
+		if err := move(filepath.Join(dir, partial), filepath.Join(dir, p.ID)); err != nil {
+			return nil, err
+		}
+	}
+	s.Checkpoint("pack-done")
+	e := p.Entry
+	e.Path, e.Where = filepath.Join(home, p.ID), where
+	if err := e.locate(s); err != nil {
 		return nil, err
 	}
-	if err := fsx.WriteJSON(filepath.Join(tmp, "manifest.json"), e); err != nil {
-		return nil, err
-	}
-	e.Path = filepath.Join(filepath.Dir(tmp), s.Stamp())
-	if err := os.Rename(tmp, e.Path); err != nil {
-		return nil, err
-	}
-	return e, s.Purge(src) // 此时只剩空目录、overlay 的 work、缓存和 meta.json
+	return &e, os.Remove(filepath.Join(home, planFile))
 }
 
-func packLayer(l *layer.Layer, dst string) error {
+func packLayer(s *store.Store, l *layer.Layer, dst string) error {
 	files := filepath.Join(dst, "files")
 	if empty, err := l.Empty(); err != nil {
 		return err
@@ -140,10 +244,12 @@ func packLayer(l *layer.Layer, dst string) error {
 		if err := fsx.WriteFile(filepath.Join(dst, "deleted.txt"), []byte(txt.String())); err != nil {
 			return err
 		}
+		s.Checkpoint("pack-upper")
 		if err := os.Rename(l.Upper(), files); err != nil {
 			return err
 		}
 	}
+	s.Checkpoint("pack-markers")
 	// 删除标记是特殊设备文件，备份工具处理不了，所以改记在 restore.json 里
 	var info restoreInfo
 	if ok, err := fsx.ReadJSON(filepath.Join(dst, "restore.json"), &info); err != nil || !ok {
@@ -176,13 +282,37 @@ func Unpack(s *store.Store, e *Entry) error {
 	if err := move(filepath.Join(e.Path, "state"), filepath.Join(dst, "state")); err != nil {
 		return err
 	}
-	infos, err := filepath.Glob(filepath.Join(e.Path, "unsubmitted", "*", "restore.json"))
+	for _, part := range e.parts(s) {
+		if err := unpackLayers(part, e.App); err != nil {
+			return err
+		}
+	}
+	m := e.Meta
+	m.Phase, m.IdleSince = "Idle", s.Now()
+	if err := s.SaveMeta(e.App, &m); err != nil {
+		return err
+	}
+	return Delete(s, e)
+}
+
+// Delete 真正删除一个条目。
+func Delete(s *store.Store, e *Entry) error {
+	for _, p := range e.parts(s) {
+		if err := s.Purge(p.Dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func unpackLayers(part Part, app string) error {
+	infos, err := fsx.Glob(part.Dir, "unsubmitted/*/restore.json")
 	if err != nil {
 		return err
 	}
 	for _, p := range infos {
 		from := filepath.Dir(p)
-		to := filepath.Join(dst, "layers", filepath.Base(from))
+		to := layer.At(part.Pool, app, filepath.Base(from)).Base
 		var info restoreInfo
 		if _, err := fsx.ReadJSON(p, &info); err != nil {
 			return err
@@ -214,24 +344,36 @@ func Unpack(s *store.Store, e *Entry) error {
 			}
 		}
 	}
-	m := e.Meta
-	m.Phase, m.IdleSince = "Idle", s.Now()
-	if err := s.SaveMeta(e.App, &m); err != nil {
-		return err
-	}
-	return s.Purge(e.Path)
+	return nil
 }
 
-// Recover 接着做完上次被打断的归档。
+// Recover 接着做完上次被打断的归档、丢弃。
 func Recover(s *store.Store) (notes []string, err error) {
 	for _, where := range []string{Attic, Trash} {
-		m, _ := filepath.Glob(filepath.Join(s.Pool, where, "*", partial))
-		for _, p := range m {
-			app := filepath.Base(filepath.Dir(p))
-			if _, err := Pack(s, app, where, "上次中断后继续"); err != nil {
-				return notes, fmt.Errorf("%s 的归档没有完成，数据在 %s：%w", app, p, err)
+		m, err := fsx.Glob(filepath.Join(s.Pool, where), "*/"+planFile)
+		if err != nil {
+			return notes, err
+		}
+		for _, f := range m {
+			p := &plan{}
+			if _, err := fsx.ReadJSON(f, p); err != nil {
+				return notes, err
 			}
-			notes = append(notes, fmt.Sprintf("上次归档 %s 被中断，已完成", app))
+			if _, err := resume(s, where, p); err != nil {
+				return notes, fmt.Errorf("%s 的归档没有完成，数据在 %s：%w", p.App, filepath.Dir(f), err)
+			}
+			notes = append(notes, fmt.Sprintf("上次归档 %s 被中断，已完成", p.App))
+		}
+	}
+	es, err := Entries(s, Attic)
+	if err != nil {
+		return notes, err
+	}
+	for _, e := range es {
+		if !e.Trashed.IsZero() { // 移到回收站时做到一半
+			if err := ToTrash(s, e); err != nil {
+				return notes, err
+			}
 		}
 	}
 	return notes, nil
@@ -245,7 +387,7 @@ type Unsubmitted struct {
 }
 
 func Pending(s *store.Store, app string) ([]Unsubmitted, error) {
-	ls, err := layer.All(s.AppDir(app))
+	ls, err := layer.All(s, app)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +443,7 @@ func Remove(s *store.Store, app, where string) (*Entry, error) {
 }
 
 func Entries(s *store.Store, where string) ([]*Entry, error) {
-	m, err := filepath.Glob(filepath.Join(s.Pool, where, "*", "[0-9]*", "manifest.json"))
+	m, err := fsx.Glob(filepath.Join(s.Pool, where), "*/[0-9]*/manifest.json")
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +451,9 @@ func Entries(s *store.Store, where string) ([]*Entry, error) {
 	for _, p := range m {
 		e := &Entry{Path: filepath.Dir(p), Where: where}
 		if _, err := fsx.ReadJSON(p, e); err != nil {
+			return nil, err
+		}
+		if err := e.locate(s); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -336,15 +481,23 @@ func Find(s *store.Store, where, arg string) (*Entry, error) {
 
 // ToTrash 把归档移到回收站。
 func ToTrash(s *store.Store, e *Entry) error {
-	e.Trashed = s.Now()
-	if err := fsx.WriteJSON(filepath.Join(e.Path, "manifest.json"), e); err != nil {
-		return err
+	if e.Trashed.IsZero() {
+		e.Trashed = s.Now()
+		if err := fsx.WriteJSON(filepath.Join(e.Path, "manifest.json"), e); err != nil {
+			return err
+		}
 	}
-	dst := filepath.Join(s.Pool, Trash, e.App, e.ID())
-	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-		return err
+	for _, p := range e.parts(s) {
+		s.Checkpoint("trash")
+		dst := filepath.Join(p.Pool, Trash, e.App, e.ID())
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return err
+		}
+		if err := move(p.Dir, dst); err != nil {
+			return err
+		}
 	}
-	return os.Rename(e.Path, dst)
+	return nil
 }
 
 // Action 是按策略到期要做的一件事。
@@ -401,7 +554,7 @@ func Due(s *store.Store) ([]Action, error) {
 		}
 		if due(since, p.TrashDeleteAfter) {
 			out = append(out, Action{"删除", "回收站 " + e.App + "/" + e.ID(), fmt.Sprintf("%d 个文件，%d KB", e.Files, e.Size>>10),
-				func() error { return s.Purge(e.Path) }})
+				func() error { return Delete(s, e) }})
 		}
 	}
 	p, err := s.Policy(spec.Policy{})
@@ -425,41 +578,56 @@ type Hit struct{ Where, App, Path, By string }
 
 // Search 在归档和回收站里按文件名和内容搜索，skipped 是因为太大而没有搜内容的文件数。
 func Search(s *store.Store, word string) (hits []Hit, skipped int, err error) {
-	const limit = 20 << 20
 	for _, where := range []string{Attic, Trash} {
 		es, err := Entries(s, where)
 		if err != nil {
 			return nil, 0, err
 		}
 		for _, e := range es {
-			m, err := fsx.Scan(e.Path)
+			for _, p := range e.parts(s) {
+				h, n, err := searchIn(p.Dir, word)
+				if err != nil {
+					return nil, 0, err
+				}
+				for _, x := range h {
+					x.Where, x.App = where, e.App
+					hits = append(hits, x)
+				}
+				skipped += n
+			}
+		}
+	}
+	return hits, skipped, nil
+}
+
+func searchIn(dir, word string) (hits []Hit, skipped int, err error) {
+	const limit = 20 << 20
+	m, err := fsx.Scan(dir)
+	if err != nil {
+		return nil, 0, err
+	}
+	for rel, st := range m {
+		user := strings.HasPrefix(rel, "state/") || (strings.HasPrefix(rel, "unsubmitted/") && strings.Contains(rel, "/files/"))
+		if !user || st.Kind == fsx.Dir {
+			continue
+		}
+		h := Hit{Path: filepath.Join(dir, rel), By: "文件名"}
+		if strings.Contains(strings.ToLower(filepath.Base(rel)), strings.ToLower(word)) {
+			hits = append(hits, h)
+		} else if st.Kind == fsx.File && st.Size > limit {
+			skipped++
+		} else if st.Kind == fsx.File {
+			f, err := fsx.Open(dir, rel)
 			if err != nil {
 				return nil, 0, err
 			}
-			for rel, st := range m {
-				user := strings.HasPrefix(rel, "state/") || (strings.HasPrefix(rel, "unsubmitted/") && strings.Contains(rel, "/files/"))
-				if !user || st.Kind == fsx.Dir {
-					continue
-				}
-				h := Hit{where, e.App, filepath.Join(e.Path, rel), "文件名"}
-				if strings.Contains(strings.ToLower(filepath.Base(rel)), strings.ToLower(word)) {
-					hits = append(hits, h)
-				} else if st.Kind == fsx.File && st.Size > limit {
-					skipped++
-				} else if st.Kind == fsx.File {
-					f, err := fsx.Open(e.Path, rel)
-					if err != nil {
-						return nil, 0, err
-					}
-					b, err := io.ReadAll(f)
-					f.Close()
-					if err != nil {
-						return nil, 0, err
-					}
-					if h.By = "内容"; bytes.Contains(b, []byte(word)) {
-						hits = append(hits, h)
-					}
-				}
+			b, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				return nil, 0, err
+			}
+			if h.By = "内容"; bytes.Contains(b, []byte(word)) {
+				hits = append(hits, h)
 			}
 		}
 	}
@@ -496,25 +664,16 @@ func Discard(s *store.Store, app string, ls []*layer.Layer) (*Entry, error) {
 	if err != nil || meta == nil {
 		return nil, err
 	}
-	dir := filepath.Join(s.Pool, Trash, app, s.Stamp())
-	n := 0
+	var changed []*layer.Layer
 	for _, l := range ls {
 		if empty, err := l.Empty(); err != nil {
 			return nil, err
-		} else if empty {
-			continue
-		}
-		n++
-		if err := packLayer(l, filepath.Join(dir, "unsubmitted", filepath.Base(l.Base))); err != nil {
-			return nil, err
+		} else if !empty {
+			changed = append(changed, l)
 		}
 	}
-	if n == 0 {
+	if len(changed) == 0 {
 		return nil, nil
 	}
-	e := &Entry{App: app, Meta: *meta, Reason: "放弃的改动", Packed: s.Now(), Path: dir, Where: Trash}
-	if e.Files, e.Size, err = Size(dir); err != nil {
-		return nil, err
-	}
-	return e, fsx.WriteJSON(filepath.Join(dir, "manifest.json"), e)
+	return start(s, Trash, &plan{Entry: Entry{App: app, Meta: *meta, Reason: "放弃的改动"}}, changed)
 }

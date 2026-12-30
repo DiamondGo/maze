@@ -57,3 +57,31 @@ func TestPolicyExampleInDesign(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+func TestAppLimitsAndNetwork(t *testing.T) {
+	for in, want := range map[string]int64{"": 0, "512m": 512 << 20, "2g": 2 << 30, "2Gi": 2 << 30, "2GB": 2 << 30, "1073741824": 1 << 30} {
+		if n, err := Bytes(in); err != nil || n != want {
+			t.Errorf("Bytes(%q) = %d, %v", in, n, err)
+		}
+	}
+	for _, in := range []string{"2", "2x", "-1g", "1.5g", "999999999999t", "g"} {
+		if n, err := Bytes(in); err == nil {
+			t.Errorf("Bytes(%q) = %d，应该报错", in, n)
+		}
+	}
+	app := func(s string) error {
+		_, err := Load([]byte("kind: App\nmetadata: {name: a}\nspec: {image: x, " + s + "}"))
+		return err
+	}
+	for _, s := range []string{"internet: any", "internet: none", "listen: [80, 443]", "connect: [{app: db, port: 5432}]", "limits: {memory: 1g, cpus: 0.5}"} {
+		if err := app(s); err != nil {
+			t.Errorf("%s：%v", s, err)
+		}
+	}
+	for _, s := range []string{"internet: yes", "internet: lan", "listen: [0]", "listen: [65536]", "listen: [80, 80]", "connect: [{app: db}]",
+		"connect: [{app: ../x, port: 1}]", "connect: [{app: db, port: 1, as: 2}]", "limits: {memory: 1}", "limits: {cpus: -1}"} {
+		if app(s) == nil {
+			t.Errorf("应该拒绝 %s", s)
+		}
+	}
+}

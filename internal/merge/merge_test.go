@@ -2,6 +2,7 @@ package merge_test
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -21,12 +22,12 @@ const objects = `
 kind: HomeDir
 metadata: {name: docs}
 spec:
-  path: Docs
+  path: DOCS
   accept: [{from: "*", merge: auto}]
 ---
 kind: App
 metadata: {name: abc}
-spec: {image: abc, mounts: [{dir: docs, mode: propose}]}
+spec: {image: abc, mounts: [{dir: docs, mode: propose, at: docs}]}
 `
 
 type env struct {
@@ -38,8 +39,14 @@ type env struct {
 
 func setup(t *testing.T, files ...string) *env {
 	t.Helper()
-	s := tu.Store(t, objects, "Docs")
-	e := &env{t, s, filepath.Join(s.Root, "Docs"), layer.Of(s, "abc", "docs", "")}
+	return setupAt(t, false, files...)
+}
+
+// setupAt 的 far 为真时，主人的目录在另一个分区上。
+func setupAt(t *testing.T, far bool, files ...string) *env {
+	t.Helper()
+	s, docs := tu.StoreWithDocs(t, far, objects)
+	e := &env{t, s, docs, tu.Place(t, s, "abc", docs)}
 	for i := 0; i < len(files); i += 2 {
 		tu.Write(t, filepath.Join(e.docs, files[i]), files[i+1])
 	}
@@ -210,8 +217,8 @@ func TestBothDeletedThenOwnerRecreates(t *testing.T) {
 func TestUndoDoesNotCauseFalseConflicts(t *testing.T) {
 	t.Parallel()
 	e := setup(t, "a", "1")
-	tu.Must(t, tu.Apply(e.s, "kind: App\nmetadata: {name: other}\nspec: {image: o, mounts: [{dir: docs, mode: propose}]}"))
-	o := &env{t, e.s, e.docs, layer.Of(e.s, "other", "docs", "")}
+	tu.Must(t, tu.Apply(e.s, "kind: App\nmetadata: {name: other}\nspec: {image: o, mounts: [{dir: docs, mode: propose, at: docs}]}"))
+	o := &env{t, e.s, e.docs, tu.Place(t, e.s, "other", e.docs)}
 	o.session("app", "write", "a", "other")
 	e.session("app", "write", "a", "2")
 	j := e.merge(e.submit(), merge.None)
@@ -348,35 +355,20 @@ func TestWeirdNames(t *testing.T) {
 	}
 }
 
-type crash struct{}
-
-// mergeCrashing 在第 n 个检查点模拟进程被杀，返回是否真的走到了那里。
 func (e *env) mergeCrashing(r *merge.Request, n int) (crashed bool) {
-	i := 0
-	e.s.Checkpoint = func(string) {
-		if i++; i == n {
-			panic(crash{})
-		}
-	}
-	defer func() {
-		e.s.Checkpoint = func(string) {}
-		if x := recover(); x != nil {
-			if _, ok := x.(crash); !ok {
-				panic(x)
-			}
-			crashed = true
-		}
-	}()
-	if _, err := merge.Merge(e.s, r, merge.None); err != nil {
-		e.Fatal(err)
-	}
-	return false
+	e.Helper()
+	return tu.CrashAt(e, e.s, n, func() error { _, err := merge.Merge(e.s, r, merge.None); return err })
 }
 
 func TestCrashAtEveryStep(t *testing.T) {
-	t.Parallel()
+	for _, far := range []bool{false, true} {
+		t.Run(fmt.Sprintf("far=%v", far), func(t *testing.T) { t.Parallel(); crashAtEveryStep(t, far) })
+	}
+}
+
+func crashAtEveryStep(t *testing.T, far bool) {
 	for n := 1; ; n++ {
-		e := setup(t, "a", "1", "b", "1", "d/x", "1", "e/deep/y", "1")
+		e := setupAt(t, far, "a", "1", "b", "1", "d/x", "1", "e/deep/y", "1")
 		e.session("app", "write", "a", "2", "app", "del", "b", "", "app", "write", "n/m/new", "2", "app", "del", "e", "", "app", "write", "d/x", "2")
 		before := tu.Tree(t, e.docs)
 		r := e.submit()
@@ -452,11 +444,15 @@ func files(m map[string]string) map[string]string {
 
 func slotContents(t *testing.T, s *store.Store) map[string]bool {
 	out := map[string]bool{}
-	m, _ := filepath.Glob(filepath.Join(s.Pool, "undo", "*", "slots", "*"))
-	for _, p := range m {
-		b, err := os.ReadFile(p)
-		tu.Must(t, err)
-		out[string(b)] = true
+	pools, err := s.Pools()
+	tu.Must(t, err)
+	for _, pool := range pools {
+		m, _ := filepath.Glob(filepath.Join(pool, "undo", "*", "slots", "*"))
+		for _, p := range m {
+			b, err := os.ReadFile(p)
+			tu.Must(t, err)
+			out[string(b)] = true
+		}
 	}
 	return out
 }

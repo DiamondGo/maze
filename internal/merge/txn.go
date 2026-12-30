@@ -92,7 +92,7 @@ func Merge(s *store.Store, r *Request, take Take) (*Journal, error) {
 	}
 	s.Checkpoint("done")
 	r.Status, r.Outcome = "merged", j.Outcome
-	if err := r.save(s); err != nil {
+	if err := r.save(); err != nil {
 		return nil, err
 	}
 	return j, finish(s, r)
@@ -204,7 +204,7 @@ func (j *Journal) stage(s *store.Store, r *Request) error {
 				return err
 			}
 		} else {
-			src := r.Payload(s, st.Item)
+			src := r.Payload(st.Item)
 			h, err := fsx.Copy(filepath.Dir(src), filepath.Base(src), slot)
 			if err != nil {
 				return err
@@ -339,7 +339,7 @@ func (j *Journal) refresh(s *store.Store) error {
 		return err
 	}
 	for _, app := range apps {
-		ls, err := layer.All(s.AppDir(app))
+		ls, err := layer.All(s, app)
 		if err != nil {
 			return err
 		}
@@ -400,8 +400,11 @@ func (j *Journal) rollback(s *store.Store) ([]string, error) {
 
 // finish 在合并生效之后收尾：清理改动层和提交包。可以重复执行。
 func finish(s *store.Store, r *Request) error {
-	l := layer.Of(s, r.App, r.Dir, r.Sub)
-	if _, err := os.Lstat(l.Upper()); err == nil {
+	l, err := layer.Existing(s, r.App, r.Dir, r.Sub)
+	if err != nil {
+		return err
+	}
+	if l != nil { // 应用数据可能已经归档或丢弃了
 		lower, err := l.Lower(s)
 		if err != nil {
 			return err
@@ -410,7 +413,7 @@ func finish(s *store.Store, r *Request) error {
 			return err
 		}
 	}
-	return s.Purge(crDir(s, r.ID))
+	return s.Purge(r.path)
 }
 
 // Journals 列出所有合并记录，按时间排序。
@@ -464,10 +467,19 @@ func Recover(s *store.Store) (notes []string, err error) {
 			return notes, err
 		}
 	}
-	tmp, _ := filepath.Glob(filepath.Join(s.Pool, "crs", ".tmp-*"))
-	for _, p := range tmp { // 提交打包到一半，改动仍在应用的改动层里
-		if err := s.Purge(p); err != nil {
+	pools, err := s.Pools()
+	if err != nil {
+		return notes, err
+	}
+	for _, pool := range pools {
+		tmp, err := fsx.Glob(pool, "crs/.tmp-*")
+		if err != nil {
 			return notes, err
+		}
+		for _, p := range tmp { // 提交打包到一半，改动仍在应用的改动层里
+			if err := s.Purge(p); err != nil {
+				return notes, err
+			}
 		}
 	}
 	rs, err := List(s)
@@ -477,7 +489,7 @@ func Recover(s *store.Store) (notes []string, err error) {
 	for _, r := range rs {
 		if j := done[r.ID]; r.Status == "pending" && j != nil { // 已全部生效，只差收尾
 			r.Status, r.Outcome = "merged", j.Outcome
-			if err := r.save(s); err != nil {
+			if err := r.save(); err != nil {
 				return notes, err
 			}
 		}

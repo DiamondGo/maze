@@ -27,7 +27,8 @@ const Big = 100_000
 type Manifest map[string]fsx.Sig
 
 type Layer struct {
-	Base string `json:"-"` // .maze/apps/<app>/layers/<key>
+	Pool string `json:"-"` // 所在分区的 .maze
+	Base string `json:"-"` // <Pool>/apps/<app>/layers/<key>
 	Dir  string `json:"dir"`
 	Sub  string `json:"sub"`
 }
@@ -35,29 +36,73 @@ type Layer struct {
 func (l *Layer) Upper() string { return filepath.Join(l.Base, "upper") }
 func (l *Layer) Work() string  { return filepath.Join(l.Base, "work") }
 
-func Of(s *store.Store, app, dir, sub string) *Layer {
-	key := dir
-	if sub != "" {
-		key += "@" + strings.NewReplacer("%", "%25", "/", "%2F").Replace(sub)
+func key(dir, sub string) string {
+	if sub == "" {
+		return dir
 	}
-	return &Layer{Base: filepath.Join(s.AppDir(app), "layers", key), Dir: dir, Sub: sub}
+	return dir + "@" + strings.NewReplacer("%", "%25", "/", "%2F").Replace(sub)
 }
 
-// All 列出一个应用数据目录里的全部改动层。
-func All(appDir string) ([]*Layer, error) {
-	m, err := filepath.Glob(filepath.Join(appDir, "layers", "*", "layer.json"))
+// At 返回某个分区上的改动层，不检查它是否存在。
+func At(pool, app, name string) *Layer {
+	return &Layer{Pool: pool, Base: filepath.Join(pool, "apps", app, "layers", name)}
+}
+
+// All 列出一个应用在所有分区上的改动层。
+func All(s *store.Store, app string) ([]*Layer, error) {
+	pools, err := s.Pools()
 	if err != nil {
 		return nil, err
 	}
 	var out []*Layer
-	for _, p := range m {
-		l := &Layer{Base: filepath.Dir(p)}
-		if _, err := fsx.ReadJSON(p, l); err != nil {
+	for _, pool := range pools {
+		m, err := fsx.Glob(filepath.Join(pool, "apps", app, "layers"), "*/layer.json")
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, l)
+		for _, p := range m {
+			l := At(pool, app, filepath.Base(filepath.Dir(p)))
+			if _, err := fsx.ReadJSON(p, l); err != nil {
+				return nil, err
+			}
+			out = append(out, l)
+		}
 	}
 	return out, nil
+}
+
+// Existing 返回已有的改动层，没有则为 nil。
+func Existing(s *store.Store, app, dir, sub string) (*Layer, error) {
+	ls, err := All(s, app)
+	for _, l := range ls {
+		if l.Dir == dir && l.Sub == sub {
+			return l, err
+		}
+	}
+	return nil, err
+}
+
+// Place 决定改动层放在哪里，在运行应用之前调用：和主人的目录同一个分区。
+//
+// 已有的层如果在别的分区（例如 HomeDir 换了位置），有改动就留在原处，没有改动才换过来。
+func Place(s *store.Store, app, dir, sub, lower string) (*Layer, error) {
+	pool, err := s.LayerPool(lower)
+	if err != nil {
+		return nil, err
+	}
+	l := At(pool, app, key(dir, sub))
+	l.Dir, l.Sub = dir, sub
+	old, err := Existing(s, app, dir, sub)
+	if err != nil {
+		return nil, err
+	}
+	if old == nil || old.Base == l.Base {
+		return l, nil
+	}
+	if empty, err := old.Empty(); err != nil || !empty {
+		return old, err
+	}
+	return l, s.Purge(old.Base)
 }
 
 // Lower 返回主人目录的真实路径。
