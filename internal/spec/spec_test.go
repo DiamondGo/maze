@@ -73,13 +73,17 @@ func TestAppLimitsAndNetwork(t *testing.T) {
 		_, err := Load([]byte("kind: App\nmetadata: {name: a}\nspec: {image: x, " + s + "}"))
 		return err
 	}
-	for _, s := range []string{"internet: any", "internet: none", "listen: [80, 443]", "connect: [{app: db, port: 5432}]", "limits: {memory: 1g, cpus: 0.5}"} {
+	for _, s := range []string{"internet: any", "internet: none", "listen: [80, 443]", "connect: [{app: db, port: 5432}]",
+		"listen: [80], connect: [{app: b, port: 80, as: 8080}, {app: c, port: 81}, {app: b, port: 82}]", "limits: {memory: 1g, cpus: 0.5}"} {
 		if err := app(s); err != nil {
 			t.Errorf("%s：%v", s, err)
 		}
 	}
 	for _, s := range []string{"internet: yes", "internet: lan", "listen: [0]", "listen: [65536]", "listen: [80, 80]", "connect: [{app: db}]",
-		"connect: [{app: ../x, port: 1}]", "connect: [{app: db, port: 1, as: 2}]", "limits: {memory: 1}", "limits: {cpus: -1}"} {
+		"connect: [{app: ../x, port: 1}]", "connect: [{app: db, port: 1, as: 70000}]", "connect: [{app: db, port: 1, as: -1}]",
+		// 两个连接，或者连接和自己的服务，不能用同一个本地端口
+		"connect: [{app: b, port: 80}, {app: c, port: 80}]", "connect: [{app: b, port: 80}, {app: c, port: 81, as: 80}]", "listen: [80], connect: [{app: b, port: 80}]",
+		"limits: {memory: 1}", "limits: {cpus: -1}"} {
 		if app(s) == nil {
 			t.Errorf("应该拒绝 %s", s)
 		}

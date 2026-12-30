@@ -74,10 +74,19 @@ type Limits struct {
 	Pids   int     `json:"pids,omitempty"`
 }
 
+// Connect 让应用用 127.0.0.1:<Local()> 或 <App>:<Port> 访问另一个应用。
 type Connect struct {
 	App  string `json:"app"`
 	Port int    `json:"port"`
-	As   int    `json:"as,omitempty"`
+	As   int    `json:"as,omitempty"` // 本地端口，默认和 Port 相同
+}
+
+// Local 是这个连接在本应用的 127.0.0.1 上占用的端口。
+func (c Connect) Local() int {
+	if c.As != 0 {
+		return c.As
+	}
+	return c.Port
 }
 
 // Policy 的空字段表示"沿用上一级"。
@@ -283,15 +292,28 @@ func (a *App) check() error {
 			return fmt.Errorf("listen 里的端口 %d 重复了", p)
 		}
 	}
-	for _, c := range a.Connect {
+	for i, c := range a.Connect {
 		if err := CheckName(c.App); err != nil {
 			return fmt.Errorf("connect：%w", err)
 		}
-		if err := port(c.Port); err != nil {
-			return err
+		for _, p := range []int{c.Port, c.Local()} {
+			if err := port(p); err != nil {
+				return err
+			}
 		}
-		if c.As != 0 {
-			return fmt.Errorf("原型还不支持 connect 的 as")
+		// 每个连接都要占用本应用 127.0.0.1 上的一个端口
+		clash := ""
+		if slices.Contains(a.Listen, c.Local()) {
+			clash = "应用自己的 listen "
+		}
+		for _, o := range a.Connect[:i] {
+			if o.Local() == c.Local() {
+				clash = fmt.Sprintf("到 %s:%d 的连接", o.App, o.Port)
+			}
+		}
+		if clash != "" {
+			return fmt.Errorf("到 %s:%d 的连接和%s都要用 127.0.0.1:%d，请用 as 换一个本地端口，例如 {app: %s, port: %d, as: %d}",
+				c.App, c.Port, clash, c.Local(), c.App, c.Port, c.Port%50000+10000)
 		}
 	}
 	// 沙箱和设备不能"声明了却没生效"，直接拒绝。

@@ -1,7 +1,8 @@
-// maze-node 在 k3s 的 Pod 里运行，由 maze 启动。它是唯一需要特权的程序，所以单独编译，不带其他依赖。
+// maze-node 在 k3s 的 Pod 里运行，由 maze 启动。它单独编译，不带其他依赖，因为 helper 需要特权。
 //
-//	maze-node helper <JSON>   挂载 overlay 并监听一个端口，收到 SIGTERM 时卸载
-//	maze-node wait <地址>     应用启动前运行：确认网络隔离已经生效
+//	maze-node helper <JSON>            挂载 overlay 并监听一个端口，收到 SIGTERM 时卸载。只有它有特权
+//	maze-node forward <JSON>           和应用一起运行：把声明过的连接转到 127.0.0.1
+//	maze-node wait <地址> [forward]    应用启动前运行：确认网络隔离已经生效，转发器已经就绪
 //
 // 等 CSI 驱动做好之后，helper 会被它取代。
 package main
@@ -22,13 +23,17 @@ import (
 )
 
 func main() {
-	err := errors.New("用法：maze-node helper <JSON> | wait <地址>")
-	if len(os.Args) == 3 {
-		switch os.Args[1] {
+	err := errors.New("用法：maze-node helper <JSON> | forward <JSON> | wait <地址> [forward]")
+	if args := os.Args[1:]; len(args) > 1 {
+		switch args[0] {
 		case "helper":
-			err = helper(os.Args[2])
+			err = helper(args[1])
+		case "forward":
+			err = forward(args[1])
 		case "wait":
-			err = wait(os.Args[2])
+			if err = isolated(args[1]); err == nil && len(args) > 2 {
+				err = forwarding()
+			}
 		}
 	}
 	if err != nil {
@@ -108,12 +113,12 @@ func unmountAll(ms []nodeapi.Overlay) (err error) {
 	return err
 }
 
-// wait 反复连接 helper 的端口，直到连不上为止。
+// isolated 反复连接 helper 的端口，直到连不上为止。
 //
 // k8s 不保证 Pod 启动时网络策略已经生效（实测 k3s 有约 0.2 秒的空窗，期间什么都能访问）。
 // helper 允许任何人连接，所以连不上就说明本 Pod 的策略已经生效。集群不执行网络策略时会一直连得上，
 // 于是超时退出，应用不会启动。
-func wait(addr string) error {
+func isolated(addr string) error {
 	deadline := time.Now().Add(nodeapi.IsolationTimeout)
 	for blocked := 0; blocked < 2; time.Sleep(50 * time.Millisecond) {
 		if c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond); err != nil {
@@ -128,4 +133,16 @@ func wait(addr string) error {
 		}
 	}
 	return nil
+}
+
+// forwarding 等转发器打开全部端口，这样应用一启动就能用。
+func forwarding() error {
+	var err error
+	for end := time.Now().Add(nodeapi.IsolationTimeout); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		var c net.Conn
+		if c, err = net.Dial("unix", nodeapi.ForwardReady); err == nil {
+			return c.Close()
+		}
+	}
+	return fmt.Errorf("转发器没有启动：%w", err)
 }

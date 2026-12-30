@@ -45,6 +45,8 @@ const (
 	labelManaged = "maze.managed"
 
 	helperPort = 4000
+	// 转发器接收别的应用连接的端口从这里开始。它在系统自动分配的范围（到 60999）之外，也很少有程序使用
+	forwardPort = 61000
 	// k3s 自带这个镜像，不用另外拉取。这里只用它提供一个空的文件系统，实际运行的是挂进去的 maze-node
 	helperImage = "rancher/mirrored-pause:3.10.2"
 	// 节点上放 overlay 挂载点的地方。不放在数据目录里，免得清理数据时误删挂载里的内容
@@ -55,6 +57,10 @@ const (
 //
 //   - helper：挂载 overlay（只有它有特权），并充当网络隔离的探测目标
 //   - app：应用本身，没有任何特权。先由 init 容器确认网络隔离已生效，再启动应用
+//
+// 应用之间的一次连接经过两个转发器，它们分别在两个应用的 Pod 里，两端的应用都以为对方就在本机：
+//
+//	web → 127.0.0.1:5432（web 的转发器）→ Service db:5432 → db 的转发器 → 127.0.0.1:5432 → db
 type K3s struct {
 	s   *store.Store
 	c   *kubernetes.Clientset
@@ -143,6 +149,14 @@ func ports(proto core.Protocol, ns ...int) (out []netv1.NetworkPolicyPort) {
 	return
 }
 
+// portName 是应用的 port 端口对外的名字，指向转发器实际监听的端口。
+// 后者在 Pod 启动时就固定了，所以 Service 和网络策略都用名字：每个 Pod 各自解析，修改声明也不会错位。
+func portName(port int) string { return fmt.Sprint("p", port) }
+
+func forwarded(port int) []netv1.NetworkPolicyPort {
+	return []netv1.NetworkPolicyPort{{Protocol: ptr(core.ProtocolTCP), Port: ptr(intstr.FromString(portName(port)))}}
+}
+
 // private 是 internet: any 也不能访问的地址：本机、局域网、集群内部、链路本地（含云主机的元数据服务）。
 var private = strings.Fields(`0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12
 	192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4`)
@@ -163,14 +177,14 @@ func (k *K3s) policies(apps map[string]*spec.App) []*netv1.NetworkPolicy {
 		for _, c := range a.Connect {
 			if t := apps[c.App]; t != nil && slices.Contains(t.Listen, c.Port) {
 				p.Spec.Egress = append(p.Spec.Egress, netv1.NetworkPolicyEgressRule{
-					To: []netv1.NetworkPolicyPeer{{PodSelector: appPods(c.App)}}, Ports: ports(core.ProtocolTCP, c.Port)})
+					To: []netv1.NetworkPolicyPeer{{PodSelector: appPods(c.App)}}, Ports: forwarded(c.Port)})
 			}
 		}
 		for _, from := range slices.Sorted(maps.Keys(apps)) {
 			for _, c := range apps[from].Connect {
 				if c.App == name && slices.Contains(a.Listen, c.Port) {
 					p.Spec.Ingress = append(p.Spec.Ingress, netv1.NetworkPolicyIngressRule{
-						From: []netv1.NetworkPolicyPeer{{PodSelector: appPods(from)}}, Ports: ports(core.ProtocolTCP, c.Port)})
+						From: []netv1.NetworkPolicyPeer{{PodSelector: appPods(from)}}, Ports: forwarded(c.Port)})
 				}
 			}
 		}
@@ -181,6 +195,27 @@ func (k *K3s) policies(apps map[string]*spec.App) []*netv1.NetworkPolicy {
 				netv1.NetworkPolicyEgressRule{Ports: append(ports(core.ProtocolUDP, 53), ports(core.ProtocolTCP, 53)...)})
 		}
 		out = append(out, p)
+	}
+	return out
+}
+
+// services 给每个被连接的应用一个固定地址，即使它还没有安装：这样先启动哪一个、中途重装哪一个都没关系。
+func (k *K3s) services(apps map[string]*spec.App) (out []*core.Service) {
+	want := map[string][]int{}
+	for _, a := range apps {
+		for _, c := range a.Connect {
+			if !slices.Contains(want[c.App], c.Port) {
+				want[c.App] = append(want[c.App], c.Port)
+			}
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(want)) {
+		svc := &core.Service{TypeMeta: meta.TypeMeta{APIVersion: "v1", Kind: "Service"}, ObjectMeta: k.meta("app-"+name, name, ""),
+			Spec: core.ServiceSpec{Selector: appPods(name).MatchLabels}}
+		for _, p := range slices.Sorted(slices.Values(want[name])) {
+			svc.Spec.Ports = append(svc.Spec.Ports, core.ServicePort{Name: portName(p), Port: int32(p), TargetPort: intstr.FromString(portName(p)), Protocol: core.ProtocolTCP})
+		}
+		out = append(out, svc)
 	}
 	return out
 }
@@ -231,19 +266,13 @@ func (k *K3s) Sync() error {
 			return offline(err)
 		}
 	}
-	for name, a := range apps {
+	for name := range apps {
 		sa := &core.ServiceAccount{TypeMeta: meta.TypeMeta{APIVersion: "v1", Kind: "ServiceAccount"}, ObjectMeta: k.meta("app-"+name, name, ""), AutomountServiceAccountToken: new(bool)}
 		if _, err := cv.ServiceAccounts(k.ns).Patch(ctx, sa.Name, types.ApplyPatchType, encode(sa), opt); err != nil {
 			return offline(err)
 		}
-		if len(a.Listen) == 0 {
-			continue
-		}
-		svc := &core.Service{TypeMeta: meta.TypeMeta{APIVersion: "v1", Kind: "Service"}, ObjectMeta: k.meta("app-"+name, name, ""),
-			Spec: core.ServiceSpec{Selector: appPods(name).MatchLabels}}
-		for _, p := range a.Listen {
-			svc.Spec.Ports = append(svc.Spec.Ports, core.ServicePort{Name: fmt.Sprint("p", p), Port: int32(p), Protocol: core.ProtocolTCP})
-		}
+	}
+	for _, svc := range k.services(apps) {
 		keep["svc/"+svc.Name] = true
 		if _, err := cv.Services(k.ns).Patch(ctx, svc.Name, types.ApplyPatchType, encode(svc), opt); err != nil {
 			return offline(err)
@@ -368,7 +397,25 @@ func (k *K3s) nodeMount(app string, i int) string {
 	return filepath.Join(nodeMounts, k.ns, app, fmt.Sprint(i))
 }
 
-func (k *K3s) appPod(app string, a *spec.App, node, canary string, hosts []core.HostAlias, mounts []Mount, argv []string, tty bool) (*core.Pod, error) {
+// forwards 决定应用的转发器怎么转发。ips 是所连接的应用的 Service 地址。
+func forwards(a *spec.App, ips map[string]string) (f nodeapi.Forward) {
+	used := slices.Clone(a.Listen)
+	for _, c := range a.Connect {
+		used = append(used, c.Local())
+		f.Out = append(f.Out, nodeapi.Out{Port: c.Local(), To: fmt.Sprintf("%s:%d", ips[c.App], c.Port)})
+	}
+	next := forwardPort
+	for _, p := range a.Listen {
+		for slices.Contains(used, next) {
+			next++
+		}
+		f.In = append(f.In, nodeapi.In{Port: next, To: p})
+		next++
+	}
+	return f
+}
+
+func (k *K3s) appPod(app string, a *spec.App, node, canary string, ips map[string]string, mounts []Mount, argv []string, tty bool) (*core.Pod, error) {
 	p := k.base(app, "app", node)
 	mem, cpus, _ := limits(a)
 	c := core.Container{Name: "app", Image: a.Image, ImagePullPolicy: core.PullIfNotPresent, Args: argv, WorkingDir: Home,
@@ -415,11 +462,28 @@ func (k *K3s) appPod(app string, a *spec.App, node, canary string, hosts []core.
 	c.VolumeMounts = append(c.VolumeMounts, core.VolumeMount{Name: "tmp", MountPath: "/tmp"})
 	p.Spec.HostUsers = ptr(!userns)
 	p.Spec.ShareProcessNamespace = ptr(true) // 应用不当 1 号进程，僵尸进程有人回收，信号也有默认处理
-	p.Spec.HostAliases = hosts
+	for _, name := range slices.Sorted(maps.Keys(ips)) {
+		p.Spec.HostAliases = append(p.Spec.HostAliases, core.HostAlias{IP: ips[name], Hostnames: []string{name}})
+	}
 	if a.Internet == "any" {
 		p.Spec.DNSPolicy, p.Spec.DNSConfig = core.DNSDefault, nil
 	}
-	p.Spec.InitContainers = []core.Container{nodeContainer("isolation", "wait", canary)}
+	isolation := nodeContainer("isolation", "wait", canary)
+	if f := forwards(a, ips); len(f.In)+len(f.Out) > 0 {
+		fc := nodeContainer("forward", "forward", string(encodeJSON(f)))
+		fc.RestartPolicy = ptr(core.ContainerRestartPolicyAlways) // 和应用同时运行，应用退出后才停止
+		fc.Resources.Limits = size(256<<20, 2000)
+		p.Spec.InitContainers = append(p.Spec.InitContainers, fc)
+		// k8s 只保证转发器的进程先启动，不保证端口已经打开
+		isolation.Command = append(isolation.Command, "forward")
+		// 应用要能用 1024 以下的端口，例如 127.0.0.1:80，转发器和应用都不是 root
+		p.Spec.SecurityContext.Sysctls = []core.Sysctl{{Name: "net.ipv4.ip_unprivileged_port_start", Value: "0"}}
+		for _, in := range f.In {
+			// 端口是转发器监听的，但要写在应用的容器上：k3s 的网络策略组件不看 sidecar 的端口名（已实测）
+			c.Ports = append(c.Ports, core.ContainerPort{Name: portName(in.To), ContainerPort: int32(in.Port), Protocol: core.ProtocolTCP})
+		}
+	}
+	p.Spec.InitContainers = append(p.Spec.InitContainers, isolation)
 	p.Spec.Containers = []core.Container{c}
 	return p, nil
 }
@@ -458,27 +522,23 @@ func (k *K3s) installNode() (string, error) {
 	return dst, os.Rename(tmp, dst)
 }
 
-// hosts 让应用可以用名字访问已声明的应用。不用集群的 DNS：那样应用能查到所有服务，还能借查询外传数据。
-func (k *K3s) hosts(a *spec.App) ([]core.HostAlias, error) {
+// targets 返回应用所连接的各个应用的地址。
+// 不用集群的 DNS：那样应用能查到所有服务，还能借查询外传数据。
+func (k *K3s) targets(a *spec.App) (map[string]string, error) {
 	ctx, cancel := timeout(10 * time.Second)
 	defer cancel()
-	var out []core.HostAlias
-	seen := map[string]bool{}
+	ips := map[string]string{}
 	for _, c := range a.Connect {
-		if seen[c.App] {
+		if ips[c.App] != "" {
 			continue
 		}
-		seen[c.App] = true
-		svc, err := k.c.CoreV1().Services(k.ns).Get(ctx, "app-"+c.App, meta.GetOptions{})
-		if apierrors.IsNotFound(err) {
-			continue
-		}
+		svc, err := k.c.CoreV1().Services(k.ns).Get(ctx, "app-"+c.App, meta.GetOptions{}) // Sync 刚建好
 		if err != nil {
 			return nil, offline(err)
 		}
-		out = append(out, core.HostAlias{IP: svc.Spec.ClusterIP, Hostnames: []string{c.App}})
+		ips[c.App] = svc.Spec.ClusterIP
 	}
-	return out, nil
+	return ips, nil
 }
 
 // ---------- 运行 ----------
@@ -498,7 +558,7 @@ func (k *K3s) Start(app string, mounts []Mount, argv []string, tty bool) (func()
 	if err != nil {
 		return nil, err
 	}
-	hosts, err := k.hosts(a)
+	ips, err := k.targets(a)
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +573,7 @@ func (k *K3s) Start(app string, mounts []Mount, argv []string, tty bool) (func()
 		canary, err := k.startHelper(ctx, k.helperPod(app, node, mounts))
 		if err == nil {
 			var p *core.Pod
-			if p, err = k.appPod(app, a, node, canary, hosts, mounts, argv, tty); err == nil {
+			if p, err = k.appPod(app, a, node, canary, ips, mounts, argv, tty); err == nil {
 				code, err = k.runApp(ctx, p, tty)
 			}
 		}

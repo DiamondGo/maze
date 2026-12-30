@@ -7,12 +7,13 @@ English | [简体中文](README.zh-CN.md)
 Run each application in its own container with a home directory that contains only the folders you gave it. When an app changes your files, the changes stay with the app until you accept them.
 
 > [!WARNING]
-> **This is an early prototype.** Only the first two of five planned steps are done: the file layer, and running apps on k3s. Commands, file formats and on-disk layout will change without a migration path. Use it on test directories only; it refuses to run on your real home directory. Do not rely on it yet to contain untrusted software.
+> **This is an early prototype.** Only the first three of five planned steps are done: the file layer, running apps on k3s, and connecting apps through `127.0.0.1`. Commands, file formats and on-disk layout will change without a migration path. Use it on test directories only; it refuses to run on your real home directory. Do not rely on it yet to contain untrusted software.
 
 ## What it does
 
 - **A private home for every app.** Whatever an app writes to `~/.config`, `~/.local` or anywhere else lands in its own storage. Other apps' files are not just unreadable, they are not there.
 - **Folders are shared by declaration.** Each mount is `ro` (read-only), `cow` (changes stay in the app), `propose` (changes can be submitted back) or `rw` (direct writes, one app per folder).
+- **Apps reach each other as if on one machine.** On k3s, an unmodified app connects to another app at `127.0.0.1`, but only on ports that both have declared.
 - **Changes are reviewed like a pull request.** `diff`, `submit`, `review`, `undo`. Rules can merge some paths automatically. Scripts, executables, symlinks, shell startup files and similar always need your approval.
 - **Uninstalling does not lose data.** App data is kept by default, and can be archived, searched and restored. It is deleted only after you move it to the trash and the trash period runs out.
 
@@ -67,9 +68,13 @@ metadata: {name: web}
 spec:
   image: example/web
   listen: [8080]
-  connect: [{app: db, port: 5432}]        # reachable as db:5432, if db declares listen: [5432]
+  connect:
+    - {app: db, port: 5432}               # at 127.0.0.1:5432, if db declares listen: [5432]
+    - {app: api, port: 8080, as: 9090}    # at 127.0.0.1:9090, because web uses 8080 itself
   internet: none                          # or any: public addresses, not your LAN
 ```
+
+Names such as `db:5432` work too. Both programs see the other side as local. Many programs do not ask local connections to log in, so only declare connections you trust.
 
 An app does not start until its network isolation has been confirmed. If the cluster does not enforce network policies, it refuses to run.
 
@@ -95,13 +100,16 @@ See [examples/demo.yaml](examples/demo.yaml) for a complete file.
 |---|---|---|
 | 1 | File layer: run, diff, submit, review, undo, archive | Prototype works |
 | 2 | Run apps on k3s, with only the declared network access | Prototype works |
-| 3 | Reach declared services of other apps at `127.0.0.1` | Not started |
+| 3 | Reach declared services of other apps at `127.0.0.1` | Prototype works |
 | 4 | CSI driver and controller | Not started |
 | 5 | Grant a single file to a running app | Not started |
 
 Known limits:
 
-- On Docker, apps have no network at all. On k3s they connect by app name, not yet through `127.0.0.1`.
+- On Docker, apps have no network at all.
+- Connections between apps are TCP only. If the other app is not running, a connection succeeds and is then reset, instead of being refused.
+- Ports added to a running app work only after you restart it. Removing one takes effect at once, but does not cut existing connections.
+- The machine that runs k3s can itself connect to the ports of your apps. Kubernetes requires this.
 - k3s has only been tested inside Docker, on a single node. Starting and cleaning up an app there takes about 3 seconds.
 - On k3s, a prompt that a program prints right at startup without a newline can be missed. Shells redraw theirs.
 - Every registered partition must be mounted, or all commands stop with an error.
@@ -132,7 +140,7 @@ The merge tests crash the merge at every step, race it against edits by the fold
 | `internal/merge` | Submit, conflicts, atomic merge, crash recovery, undo |
 | `internal/life` | Uninstall, archive, trash, expiry |
 | `internal/runtime` | Running apps on Docker or k3s, network policies |
-| `cmd/maze-node` | The only privileged part on k3s: mounts overlays, checks isolation |
+| `cmd/maze-node` | Runs inside the k3s Pods: mounts overlays (the only privileged part), forwards `127.0.0.1`, checks isolation |
 
 ## License
 

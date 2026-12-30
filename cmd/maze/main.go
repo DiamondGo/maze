@@ -265,7 +265,18 @@ func cmdStop(s *store.Store, a *args) error {
 	if err != nil {
 		return err
 	}
-	return rt.Stop(app)
+	if err := rt.Stop(app); err != nil {
+		return err
+	}
+	for range 50 { // 等运行它的那个 maze 也退出，之后就能马上重新启动
+		var un func()
+		if un, err = s.LockApp(app); err == nil {
+			un()
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return err
 }
 
 func cmdStorage(s *store.Store, a *args) error {
@@ -305,10 +316,16 @@ func cmdApply(s *store.Store, a *args) error {
 	if err != nil {
 		return err
 	}
+	before := map[string]*spec.App{}
 	for _, o := range objs {
 		if app, ok := o.Spec.(*spec.App); ok {
 			if _, err := rt.Check(app); err != nil {
 				return fmt.Errorf("App/%s：%w", o.Metadata.Name, err)
+			}
+			if old, err := s.App(o.Metadata.Name); err == nil {
+				before[o.Metadata.Name] = old
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
 			}
 		}
 		notes, err := s.Apply(o, a.has("--adopt"))
@@ -329,9 +346,29 @@ func cmdApply(s *store.Store, a *args) error {
 			for _, n := range notes {
 				say("注意：%s：%s", o.Metadata.Name, n)
 			}
+			if err := needsRestart(rt, o.Metadata.Name, before[o.Metadata.Name], app); err != nil {
+				return err
+			}
 		}
 	}
 	return syncNetwork(rt)
+}
+
+// needsRestart 提醒用户：运行中的应用，端口在启动时就固定了，新增的要重启才有。
+func needsRestart(rt runtime.Runtime, name string, old, app *spec.App) error {
+	if _, ok := rt.(*runtime.K3s); !ok || old == nil {
+		return nil
+	}
+	added := slices.ContainsFunc(app.Listen, func(p int) bool { return !slices.Contains(old.Listen, p) }) ||
+		slices.ContainsFunc(app.Connect, func(c spec.Connect) bool { return !slices.Contains(old.Connect, c) })
+	if !added {
+		return nil
+	}
+	on, err := rt.Running(name)
+	if err == nil && on {
+		say("注意：%s 正在运行，重启后才能使用新增的 listen 和 connect", name)
+	}
+	return err
 }
 
 // syncNetwork 让新的声明对正在运行的应用也生效。

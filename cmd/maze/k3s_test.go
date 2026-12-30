@@ -66,7 +66,7 @@ func wantNet(t *testing.T, who, out string, open ...string) {
 			t.Errorf("%s → %s 是 %s，应为 %s", who, name, state, want)
 		}
 	}
-	if n < 7 {
+	if n < 9 {
 		t.Errorf("%s 的结果不全：%s", who, out)
 	}
 }
@@ -79,14 +79,15 @@ func TestNetwork(t *testing.T) {
 	c.ok("apply", "-f", c.root+"/net.yaml")
 	// 6000 端口在监听但没有声明
 	c.start("db", "hostname -i > ~/ip; nc -lk -p 5432 -e echo ok & nc -lk -p 6000 -e echo ok & sleep 1; echo up; wait")
+	// 应用自己打开的端口谁都不能直接连，声明过的也要经过转发器（61000）
 	b, err := os.ReadFile(c.root + "/.maze/apps/db/state/ip")
 	tu.Must(t, err)
 	db := strings.TrimSpace(string(b))
 	node := db[:strings.LastIndexByte(db, '.')] + ".1" // 节点自己，kubelet 监听着 10250
-	all := probe + "t db " + db + " 5432 & t db-undeclared " + db + " 6000 & t api $KUBERNETES_SERVICE_HOST 443 & t node " + node +
+	all := probe + "t db-direct " + db + " 5432 & t db-undeclared " + db + " 6000 & t db-forward " + db + " 61000 & t localhost 127.0.0.1 5432 & t api $KUBERNETES_SERVICE_HOST 443 & t node " + node +
 		" 10250 & t internet 1.1.1.1 443 & t dns 8.8.8.8 53 & t db-by-name db 5432 & wait; env; ls /var/run/secrets/kubernetes.io 2>&1; true"
 
-	want := map[string][]string{"evil1": nil, "evil2": nil, "evil3": nil, "web": {"db", "db-by-name"}, "net": {"internet", "dns"}}
+	want := map[string][]string{"evil1": nil, "evil2": nil, "evil3": nil, "web": {"db-forward", "db-by-name", "localhost"}, "net": {"internet", "dns"}}
 	var wg sync.WaitGroup
 	for app, open := range want {
 		wg.Go(func() {
@@ -106,18 +107,87 @@ func TestNetwork(t *testing.T) {
 	}
 
 	// 撤销声明后，正在运行的应用也立刻失去权限
-	c.start("web", probe+"t db db 5432 > ~/first; echo up; while :; do t db db 5432 > ~/now.tmp; mv ~/now.tmp ~/now; sleep 0.2; done")
-	c.file(".maze/apps/web/state/first", "db=open\n")
+	c.start("web", `get() { echo "$(nc -w2 db 5432 </dev/null 2>/dev/null) $(nc -w2 127.0.0.1 5432 </dev/null 2>/dev/null)"; }
+		get > ~/first; echo up; while :; do get > ~/now.tmp; mv ~/now.tmp ~/now; sleep 0.2; done`)
+	c.file(".maze/apps/web/state/first", "ok ok\n")
 	tu.Write(t, c.root+"/web.yaml", "kind: App\nmetadata: {name: web}\nspec: {image: \"alpine:latest\"}")
 	c.ok("apply", "-f", c.root+"/web.yaml")
-	for i := 0; ; i++ {
-		if b, _ := os.ReadFile(c.root + "/.maze/apps/web/state/now"); string(b) == "db=blocked\n" {
-			break
-		}
-		if i > 50 {
-			t.Fatal("撤销 5 秒后仍能访问")
+	c.eventually("web", "now", " \n") // 两种方式都没有回答
+}
+
+// eventually 等应用把 want 写进它的 ~/name。
+func (c cli) eventually(app, name, want string) {
+	c.Helper()
+	var b []byte
+	for range 80 {
+		if b, _ = os.ReadFile(c.root + "/.maze/apps/" + app + "/state/" + name); string(b) == want {
+			return
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+	c.Fatalf("%s 的 %s 是 %q，应为 %q", app, name, b, want)
+}
+
+// 第 3 步的完成标准：未修改的应用可以用 127.0.0.1 连到声明的服务。
+// 服务端只监听 127.0.0.1，客户端也只认识 127.0.0.1。先启动客户端，这时服务端还没有安装。
+func TestLocalhost(t *testing.T) {
+	t.Parallel()
+	c := setup(t, "k3s")
+	tu.Write(t, c.root+"/web.yaml", `
+kind: App
+metadata: {name: web}
+spec: {image: "alpine:latest", listen: [7000], connect: [{app: db, port: 80}, {app: db, port: 8080, as: 9090}]}`)
+	tu.Write(t, c.root+"/db.yaml", `
+kind: App
+metadata: {name: db}
+spec: {image: "alpine:latest", listen: [80, 8080], connect: [{app: web, port: 7000}]}`)
+	if out := c.ok("apply", "-f", c.root+"/web.yaml"); !strings.Contains(out, "还没有应用 db") {
+		t.Errorf("应提醒 db 还不存在：%s", out)
+	}
+	// 第一条命令就访问：转发器必须在应用之前就绪。没有服务时应当报错，而不是"成功但没有内容"
+	c.start("web", `wget -T2 -O- http://127.0.0.1/ > ~/early 2>&1
+		nc -lk -s 127.0.0.1 -p 7000 -e echo web & echo up
+		while :; do echo "$(nc -w2 127.0.0.1 80 </dev/null 2>&1) $(nc -w2 localhost 9090 </dev/null 2>&1)" > ~/now.tmp; mv ~/now.tmp ~/now; sleep 0.2; done`)
+	if b, err := os.ReadFile(c.root + "/.maze/apps/web/state/early"); err != nil || !strings.Contains(string(b), "reset by peer") {
+		t.Errorf("服务没有启动时：%q %v", b, err)
+	}
+	c.ok("apply", "-f", c.root+"/db.yaml")
+	for _, name := range []string{"first", "second"} { // 第二次是重启后的 db，它的地址变了，web 不用重启
+		c.start("db", "nc -lk -s 127.0.0.1 -p 80 -e echo "+name+" & nc -lk -p 8080 -e echo other & nc -w2 127.0.0.1 7000 </dev/null > ~/web; echo up; wait")
+		c.file(".maze/apps/db/state/web", "web\n") // 反方向同时也通
+		c.eventually("web", "now", name+" other\n")
+		c.ok("stop", "db") // 返回之后就能马上重新启动
+		c.eventually("web", "now", " \n")
+	}
+
+	c.ok("stop", "web") // 它一直在访问同一个端口
+
+	// 应用写完马上退出，对方读得慢：数据也要全部送到
+	tu.Write(t, c.root+"/send.yaml", `
+kind: App
+metadata: {name: send}
+spec: {image: "alpine:latest", connect: [{app: db, port: 80}]}`)
+	c.ok("apply", "-f", c.root+"/send.yaml")
+	c.start("db", "nc -lk -s 127.0.0.1 -p 80 -e sh -c 'read n; sleep 4; wc -c > ~/got-$n' & sleep 0.5; echo up; wait")
+	// 这样的大小刚好能让应用早早写完，而大部分数据还堵在转发器里
+	c.sh("send", `for n in 7 8 9 10; do nc 127.0.0.1 80 -e sh -c "echo $n; head -c ${n}000000 /dev/zero" & done; wait`)
+	for _, n := range []string{"7", "8", "9", "10"} {
+		c.eventually("db", "got-"+n, n+"000000\n")
+	}
+
+	// 运行中的应用新增端口要重启，撤销不用
+	tu.Write(t, c.root+"/db2.yaml", `
+kind: App
+metadata: {name: db}
+spec: {image: "alpine:latest", listen: [80, 8080, 81]}`) // 新增 81，去掉 connect
+	if out := c.ok("apply", "-f", c.root+"/db2.yaml"); !strings.Contains(out, "重启后才能使用新增") {
+		t.Errorf("应提醒重启：%s", out)
+	}
+	if out := c.ok("apply", "-f", c.root+"/db.yaml"); !strings.Contains(out, "重启后才能使用新增") {
+		t.Errorf("新增 connect 也要提醒：%s", out)
+	}
+	if out := c.ok("apply", "-f", c.root+"/db.yaml"); strings.Contains(out, "重启") {
+		t.Errorf("没有变化时不用提醒：%s", out)
 	}
 }
 
