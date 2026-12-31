@@ -3,24 +3,29 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"maze/internal/fsx"
 	"maze/internal/layer"
 	"maze/internal/life"
 	"maze/internal/merge"
+	"maze/internal/nodeapi"
 	"maze/internal/runtime"
 	"maze/internal/spec"
 	"maze/internal/store"
 
 	"golang.org/x/term"
+	core "k8s.io/api/core/v1"
 )
 
 const usage = `用法：maze [--root 目录] <命令>        （也可以用环境变量 MAZE_ROOT 指定目录）
@@ -30,8 +35,10 @@ const usage = `用法：maze [--root 目录] <命令>        （也可以用环�
   runtime [docker|k3s <kubeconfig>]      查看或选择用什么运行应用
                                          原来的 k3s 已经不在时加 --force
   apply -f <文件> [--adopt]              创建或更新 HomeDir、App、MazePolicy
-  run <应用> [-- 命令...]                运行应用
+  run <应用> [-- 命令...]                在前台运行应用，退出后清理
+  start <应用>                           让应用在后台一直运行，重启后也会恢复（仅 k3s）
   stop <应用>                            停止应用
+  logs <应用> [--follow]                 查看后台应用的输出（k3s）
   diff <应用>                            查看应用还没提交的改动
   submit <应用>                          提交改动
   discard <应用> <目录>                  放弃对某个目录的改动（移到回收站）
@@ -66,7 +73,7 @@ type args struct {
 // parse 允许选项出现在任意位置，不认识的选项报错。
 func parse(in []string) (*args, error) {
 	a := &args{flags: map[string]string{}}
-	bools := []string{"--adopt", "--approve", "--reject", "--skip-changed", "--keep", "--archive", "--discard", "--apply", "--force"}
+	bools := []string{"--adopt", "--approve", "--reject", "--skip-changed", "--keep", "--archive", "--discard", "--apply", "--force", "--follow"}
 	for i := 0; i < len(in); i++ {
 		switch x := in[i]; {
 		case x == "--":
@@ -119,6 +126,9 @@ func run(argv []string) (int, error) {
 		}
 		return 0, err
 	}
+	if a.pos[0] == "controller" { // 由 maze 部署到集群里运行，见 internal/runtime/deploy.go
+		return 0, runController(a)
+	}
 	root := a.flags["--root"]
 	if root == "" {
 		root = os.Getenv("MAZE_ROOT")
@@ -144,13 +154,22 @@ func run(argv []string) (int, error) {
 		return 1, err
 	}
 	for _, n := range append(n1, n2...) {
-		say("注意：%s", n)
+		fmt.Fprintln(os.Stderr, "注意："+n)
 	}
-	if a.pos[0] == "run" { // 应用运行期间不能占着全局锁
-		return cmdRun(s, a, func() { unlock(); unlock = func() {} })
+	// 这几个命令要等应用启动或退出。这期间不能占着全局锁，驱动准备目录时也要用它
+	once := func() { unlock(); unlock = func() {} }
+	switch a.pos[0] {
+	case "run":
+		return cmdRun(s, a, once)
+	case "start":
+		return 0, cmdStart(s, a, once)
+	case "stop":
+		return 0, cmdStop(s, a, once)
+	case "prepare": // 由驱动在集群里运行
+		return cmdPrepare(s, a)
 	}
 	cmds := map[string]func(*store.Store, *args) error{
-		"storage": cmdStorage, "runtime": cmdRuntime, "stop": cmdStop, "apply": cmdApply, "diff": cmdDiff, "submit": cmdSubmit, "discard": cmdDiscard,
+		"storage": cmdStorage, "runtime": cmdRuntime, "logs": cmdLogs, "apply": cmdApply, "diff": cmdDiff, "submit": cmdSubmit, "discard": cmdDiscard,
 		"review": cmdReview, "undo": cmdUndo, "rm": cmdRm, "state": cmdState, "attic": cmdEntries, "trash": cmdEntries,
 		"search": cmdSearch, "gc": cmdGC,
 	}
@@ -253,7 +272,72 @@ func cmdRuntime(s *store.Store, a *args) error {
 	return syncNetwork(rt)
 }
 
-func cmdStop(s *store.Store, a *args) error {
+// known 返回一个已安装的应用的名字。
+func known(s *store.Store, a *args) (string, error) {
+	app, err := a.arg(1, "应用")
+	if err != nil {
+		return "", err
+	}
+	if len(a.pos) > 2 {
+		return "", errors.New("要在应用里执行的命令请写在 -- 之后")
+	}
+	_, err = s.App(app)
+	return app, err
+}
+
+func onK3s(s *store.Store, what string) (*runtime.K3s, error) {
+	rt, _, err := runtime.Load(s)
+	if err != nil {
+		return nil, err
+	}
+	k, ok := rt.(*runtime.K3s)
+	if !ok {
+		return nil, fmt.Errorf("%s要用 k3s，见 maze runtime", what)
+	}
+	return k, nil
+}
+
+func cmdStart(s *store.Store, a *args, unlock func()) error {
+	app, err := known(s, a)
+	if err != nil {
+		return err
+	}
+	if len(a.rest) > 0 {
+		return errors.New("后台应用运行声明里的 command，不能另外指定命令")
+	}
+	k, err := onK3s(s, "在后台运行")
+	if err != nil {
+		return err
+	}
+	un, err := exclusive(s, app)
+	if err != nil {
+		return err
+	}
+	un()
+	if err := k.Sync(); err != nil {
+		return err
+	}
+	unlock()
+	if err := k.Up(app); err != nil {
+		return err
+	}
+	say("%s 已在后台运行。查看输出：maze logs %s，停止：maze stop %s", app, app, app)
+	return nil
+}
+
+func cmdLogs(s *store.Store, a *args) error {
+	app, err := known(s, a)
+	if err != nil {
+		return err
+	}
+	k, err := onK3s(s, "查看后台应用的输出")
+	if err != nil {
+		return err
+	}
+	return k.Logs(app, a.has("--follow"))
+}
+
+func cmdStop(s *store.Store, a *args, unlock func()) error {
 	app, err := a.arg(1, "应用")
 	if err != nil {
 		return err
@@ -265,6 +349,7 @@ func cmdStop(s *store.Store, a *args) error {
 	if err != nil {
 		return err
 	}
+	unlock()
 	if err := rt.Stop(app); err != nil {
 		return err
 	}
@@ -276,7 +361,53 @@ func cmdStop(s *store.Store, a *args) error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	if err == nil {
+		remindPending(s, app)
+	}
 	return err
+}
+
+func runController(a *args) error {
+	var t runtime.Site
+	arg, err := a.arg(1, "参数")
+	if err == nil {
+		err = json.Unmarshal([]byte(arg), &t)
+	}
+	if err != nil {
+		return err
+	}
+	return runtime.RunController(t)
+}
+
+// cmdPrepare 是 CSI 驱动的子进程，见 cmd/maze-csi。
+func cmdPrepare(s *store.Store, a *args) (int, error) {
+	var r nodeapi.Request
+	arg, err := a.arg(1, "参数")
+	if err == nil {
+		err = json.Unmarshal([]byte(arg), &r)
+	}
+	var src nodeapi.Source
+	var note string
+	if err == nil {
+		var pod *core.Pod
+		if pod, err = runtime.FindPod(r); err == nil {
+			src, note, err = runtime.Provide(s, r, pod)
+		}
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		switch {
+		case errors.Is(err, runtime.ErrRefused):
+			return nodeapi.ExitRefused, nil
+		case errors.Is(err, runtime.ErrRetry):
+			return nodeapi.ExitRetry, nil
+		}
+		return 1, nil
+	}
+	if note != "" {
+		fmt.Fprintln(os.Stderr, note)
+	}
+	return 0, json.NewEncoder(os.Stdout).Encode(src)
 }
 
 func cmdStorage(s *store.Store, a *args) error {
@@ -354,21 +485,29 @@ func cmdApply(s *store.Store, a *args) error {
 	return syncNetwork(rt)
 }
 
-// needsRestart 提醒用户：运行中的应用，端口在启动时就固定了，新增的要重启才有。
+// needsRestart 提醒用户：在前台运行的应用，端口在启动时就固定了，新增的要重启才有。
 func needsRestart(rt runtime.Runtime, name string, old, app *spec.App) error {
-	if _, ok := rt.(*runtime.K3s); !ok || old == nil {
+	k, ok := rt.(*runtime.K3s)
+	if !ok || old == nil {
 		return nil
 	}
-	added := slices.ContainsFunc(app.Listen, func(p int) bool { return !slices.Contains(old.Listen, p) }) ||
-		slices.ContainsFunc(app.Connect, func(c spec.Connect) bool { return !slices.Contains(old.Connect, c) })
-	if !added {
+	on, err := k.Running(name)
+	if err != nil || !on {
+		return err
+	}
+	if service, err := k.Service(name); err != nil {
+		return err
+	} else if service { // 由控制器重启
+		if !reflect.DeepEqual(old, app) {
+			say("%s 正在后台运行，会按新的声明自动重启", name)
+		}
 		return nil
 	}
-	on, err := rt.Running(name)
-	if err == nil && on {
+	if slices.ContainsFunc(app.Listen, func(p int) bool { return !slices.Contains(old.Listen, p) }) ||
+		slices.ContainsFunc(app.Connect, func(c spec.Connect) bool { return !slices.Contains(old.Connect, c) }) {
 		say("注意：%s 正在运行，重启后才能使用新增的 listen 和 connect", name)
 	}
-	return err
+	return nil
 }
 
 // syncNetwork 让新的声明对正在运行的应用也生效。
@@ -380,14 +519,7 @@ func syncNetwork(rt runtime.Runtime) error {
 }
 
 func cmdRun(s *store.Store, a *args, unlock func()) (int, error) {
-	app, err := a.arg(1, "应用")
-	if err != nil {
-		return 1, err
-	}
-	if len(a.pos) > 2 {
-		return 1, errors.New("要在应用里执行的命令请写在 -- 之后")
-	}
-	spec, err := s.App(app)
+	app, err := known(s, a)
 	if err != nil {
 		return 1, err
 	}
@@ -395,31 +527,14 @@ func cmdRun(s *store.Store, a *args, unlock func()) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	un = sync.OnceFunc(un)
 	defer un()
-	meta, err := s.Meta(app)
-	if err != nil {
-		return 1, err
-	}
-	if meta == nil {
-		meta = newMeta(s, spec)
-	}
-	meta.LastRun = s.Now()
-	if err := s.SaveMeta(app, meta); err != nil {
-		return 1, err
-	}
 	rt, _, err := runtime.Load(s)
 	if err != nil {
 		return 1, err
 	}
-	mounts, notes, err := runtime.Prepare(s, app)
-	if err != nil {
-		return 1, err
-	}
-	for _, n := range notes {
-		fmt.Fprintln(os.Stderr, "注意："+n)
-	}
 	tty := term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
-	run, err := rt.Start(app, mounts, a.rest, tty)
+	run, err := rt.Start(app, a.rest, tty, un)
 	if err != nil {
 		return 1, err
 	}
@@ -429,6 +544,12 @@ func cmdRun(s *store.Store, a *args, unlock func()) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	un()
+	again, err := s.LockApp(app)
+	if err != nil { // 别的命令已经在用它了，下面的提示就不可靠了
+		return code, nil
+	}
+	defer again()
 	// 提示写到 stderr，不混进应用的输出
 	stray, err := life.Strays(s, app, start)
 	if err != nil {
@@ -445,13 +566,18 @@ func cmdRun(s *store.Store, a *args, unlock func()) (int, error) {
 		}
 		fmt.Fprintf(os.Stderr, "可以到 %s/state 里取\n", s.AppDir(app))
 	}
+	return code, remindPending(s, app)
+}
+
+// remindPending 提示还没提交的改动。
+func remindPending(s *store.Store, app string) error {
 	ps, err := life.Pending(s, app)
 	for _, p := range ps {
 		if p.Err == nil {
 			fmt.Fprintf(os.Stderr, "\n%s 对 %s 有 %d 处未提交的改动：maze diff %s\n", app, p.Layer.Dir, len(p.Changes), app)
 		}
 	}
-	return code, err
+	return err
 }
 
 func cmdDiff(s *store.Store, a *args) error {

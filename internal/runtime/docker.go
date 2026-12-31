@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -20,12 +19,6 @@ import (
 
 // Docker 用本机的 Docker 运行应用。应用没有任何网络。
 type Docker struct{ s *store.Store }
-
-// scope 区分不同的 maze 目录，它们可以有同名应用。
-func scope(s *store.Store) string {
-	h := sha256.Sum256([]byte(s.Root))
-	return fmt.Sprintf("maze-%x", h[:4])
-}
 
 func (d *Docker) name(app string) string { return scope(d.s) + "-" + app }
 
@@ -65,10 +58,17 @@ func (d *Docker) Stop(app string) error {
 	return fmt.Errorf("%s 的容器没有删除干净", app)
 }
 
-func (d *Docker) Start(app string, mounts []Mount, argv []string, tty bool) (func() (int, error), error) {
+func (d *Docker) Start(app string, argv []string, tty bool, _ func()) (func() (int, error), error) {
 	a, err := d.s.App(app)
 	if err != nil {
 		return nil, err
+	}
+	mounts, notes, err := Prepare(d.s, app)
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range notes {
+		fmt.Fprintln(os.Stderr, "注意："+n)
 	}
 	mem, cpus, pids := limits(a)
 	if a.Limits.Pids > 0 {

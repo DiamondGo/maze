@@ -11,16 +11,11 @@ import (
 
 	"maze/internal/fsx"
 	"maze/internal/spec"
-	"maze/internal/store"
 )
 
 type mount = spec.Mount
 
 func loadObjects(b []byte) ([]spec.Object, error) { return spec.Load(b) }
-
-func newMeta(s *store.Store, a *spec.App) *store.AppMeta {
-	return &store.AppMeta{Source: spec.ImageSource(a.Image), Image: a.Image, Phase: "Active", Created: s.Now(), Retention: a.State.Retention}
-}
 
 const maxLines = 200
 

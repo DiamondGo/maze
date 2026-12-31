@@ -1,9 +1,9 @@
 export GOFLAGS = -buildvcs=false
-# maze-node 会被挂进空的容器里运行，必须静态链接
+# 这些程序会被挂进空的容器里运行，必须静态链接
 export CGO_ENABLED = 0
 
 build:
-	go build -o bin/ ./cmd/maze ./cmd/maze-node
+	go build -o bin/ ./cmd/maze ./cmd/maze-csi ./cmd/maze-node
 
 # 端到端测试需要 docker 和 alpine 镜像；加 -short 跳过它们。
 # k3s 的部分要先运行 make k3s-up，否则会跳过

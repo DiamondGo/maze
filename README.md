@@ -7,7 +7,7 @@ English | [简体中文](README.zh-CN.md)
 Run each application in its own container with a home directory that contains only the folders you gave it. When an app changes your files, the changes stay with the app until you accept them.
 
 > [!WARNING]
-> **This is an early prototype.** Only the first three of five planned steps are done: the file layer, running apps on k3s, and connecting apps through `127.0.0.1`. Commands, file formats and on-disk layout will change without a migration path. Use it on test directories only; it refuses to run on your real home directory. Do not rely on it yet to contain untrusted software.
+> **This is an early prototype.** Four of five planned steps are done: the file layer, running apps on k3s, connecting apps through `127.0.0.1`, and a CSI driver and controller that handle mounts and background apps. Commands, file formats and on-disk layout will change without a migration path. Use it on test directories only; it refuses to run on your real home directory. Do not rely on it yet to contain untrusted software.
 
 ## What it does
 
@@ -78,6 +78,16 @@ Names such as `db:5432` work too. Both programs see the other side as local. Man
 
 An app does not start until its network isolation has been confirmed. If the cluster does not enforce network policies, it refuses to run.
 
+Services can keep running in the background, using the `command` from their declaration. They come back after a crash or a restart of k3s:
+
+```sh
+bin/maze start db
+bin/maze logs db --follow
+bin/maze stop db                          # its changes can be submitted once it has stopped
+```
+
+The CSI driver is the only privileged part in the cluster. Before every mount it checks the Pod against the declaration on your disk, so forging a Pod or editing the declaration in the cluster cannot show an app one more folder. Neither your data nor your declarations live in the cluster, so deleting the whole cluster loses nothing.
+
 ### Describing an app
 
 An app is described in YAML:
@@ -101,7 +111,7 @@ See [examples/demo.yaml](examples/demo.yaml) for a complete file.
 | 1 | File layer: run, diff, submit, review, undo, archive | Prototype works |
 | 2 | Run apps on k3s, with only the declared network access | Prototype works |
 | 3 | Reach declared services of other apps at `127.0.0.1` | Prototype works |
-| 4 | CSI driver and controller | Not started |
+| 4 | CSI driver and controller: check every Pod before mounting, keep apps running in the background | Prototype works |
 | 5 | Grant a single file to a running app | Not started |
 
 Known limits:
@@ -110,6 +120,7 @@ Known limits:
 - Connections between apps are TCP only. If the other app is not running, a connection succeeds and is then reset, instead of being refused.
 - Ports added to a running app work only after you restart it. Removing one takes effect at once, but does not cut existing connections.
 - The machine that runs k3s can itself connect to the ports of your apps. Kubernetes requires this.
+- A cluster admin can run commands as any app and see everything that app sees, so protect the kubeconfig.
 - k3s has only been tested inside Docker, on a single node. Starting and cleaning up an app there takes about 3 seconds.
 - On k3s, a prompt that a program prints right at startup without a newline can be missed. Shells redraw theirs.
 - Every registered partition must be mounted, or all commands stop with an error.
@@ -139,8 +150,9 @@ The merge tests crash the merge at every step, race it against edits by the fold
 | `internal/layer` | What an app changed |
 | `internal/merge` | Submit, conflicts, atomic merge, crash recovery, undo |
 | `internal/life` | Uninstall, archive, trash, expiry |
-| `internal/runtime` | Running apps on Docker or k3s, network policies |
-| `cmd/maze-node` | Runs inside the k3s Pods: mounts overlays (the only privileged part), forwards `127.0.0.1`, checks isolation |
+| `internal/runtime` | Running apps on Docker or k3s, network policies, the controller, checking Pods |
+| `cmd/maze-csi` | The CSI driver on k3s: does the mounting, and is the only privileged part |
+| `cmd/maze-node` | Runs inside the k3s Pods without privileges: forwards `127.0.0.1`, checks isolation |
 
 ## License
 

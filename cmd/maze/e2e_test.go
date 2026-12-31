@@ -24,7 +24,7 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	bin = filepath.Join(dir, "maze")
-	build := exec.Command("go", "build", "-buildvcs=false", "-o", dir, ".", "../maze-node")
+	build := exec.Command("go", "build", "-buildvcs=false", "-o", dir, ".", "../maze-csi", "../maze-node")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {
 		panic(string(out))
@@ -155,7 +155,11 @@ func setup(t *testing.T, kind string) cli {
 	c.ok("init", c.root)
 	if kind == "k3s" {
 		c.ok("runtime", "k3s", kubeconfig(t))
-		c.leave = sync.OnceFunc(func() { c.ok("runtime", "docker") })
+		c.leave = sync.OnceFunc(func() {
+			if out, err := c.try("runtime", "docker"); err != nil {
+				t.Errorf("清理集群：%s", out)
+			}
+		})
 		t.Cleanup(c.leave)
 	}
 	c.ok("apply", "-f", c.root+"/objs.yaml")

@@ -107,14 +107,18 @@ func (s *Store) lock(name string, how int) (func(), error) {
 
 func (s *Store) Lock() (func(), error) { return s.lock("global", unix.LOCK_EX) }
 
+// AppLock 是应用锁的文件。
+func (s *Store) AppLock(app string) string { return filepath.Join(s.Pool, "locks", "app-"+app) }
+
 // LockApp 保证同一时间只有一个操作在用这个应用的数据。
+// 应用在 k3s 上运行时，锁由 CSI 驱动持有，直到数据真正卸载。
 func (s *Store) LockApp(app string) (func(), error) {
 	if err := spec.CheckName(app); err != nil {
 		return nil, err
 	}
 	un, err := s.lock("app-"+app, unix.LOCK_EX|unix.LOCK_NB)
 	if errors.Is(err, unix.EWOULDBLOCK) {
-		return nil, fmt.Errorf("%s 正在运行，请先退出它", app)
+		return nil, fmt.Errorf("%s 还在运行，请先退出它，或者 maze stop %s", app, app)
 	}
 	return un, err
 }
@@ -193,6 +197,15 @@ func (s *Store) AddStorage(name, path string) error {
 	}
 	m[name] = path
 	return fsx.WriteJSON(filepath.Join(s.Pool, "storages.json"), m)
+}
+
+// Dirs 返回主目录和全部 storage 的路径。
+func (s *Store) Dirs() ([]string, error) {
+	pools, err := s.Pools()
+	for i, p := range pools {
+		pools[i] = filepath.Dir(p)
+	}
+	return pools, err
 }
 
 // Pools 返回全部 .maze，主目录的在最前面。有分区没挂载时报错，而不是跳过：

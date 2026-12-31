@@ -23,7 +23,7 @@ up)
 		set -- "$@" --mount "type=bind,src=$d,dst=$d"
 		n=$((n - 1))
 	done
-	# maze 自带网络策略以外不需要的组件都关掉。Pod 之间要能看到 maze-node 挂的 overlay，所以把挂载设为共享
+	# maze 自带网络策略以外不需要的组件都关掉。应用的 Pod 要能看到 maze-csi 挂的内容，所以把挂载设为共享
 	docker run -d --name $name --hostname $name --privileged \
 		--publish "127.0.0.1:$port:6443" --tmpfs /run --tmpfs /var/run \
 		--volume $name-data:/var/lib/rancher/k3s --volume $name-kubelet:/var/lib/kubelet \

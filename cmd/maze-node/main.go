@@ -1,136 +1,140 @@
-// maze-node 在 k3s 的 Pod 里运行，由 maze 启动。它单独编译，不带其他依赖，因为 helper 需要特权。
+// maze-node 在 k3s 的 Pod 里运行，由 maze 部署。它没有特权，也不带其他依赖。
 //
-//	maze-node helper <JSON>            挂载 overlay 并监听一个端口，收到 SIGTERM 时卸载。只有它有特权
-//	maze-node forward <JSON>           和应用一起运行：把声明过的连接转到 127.0.0.1
-//	maze-node wait <地址> [forward]    应用启动前运行：确认网络隔离已经生效，转发器已经就绪
-//
-// 等 CSI 驱动做好之后，helper 会被它取代。
+//	maze-node forward <JSON>             和应用一起运行：把声明过的连接转到 127.0.0.1
+//	maze-node wait <socket> [forward]    应用启动前运行：确认网络隔离已经生效，转发器已经就绪
+//	maze-node canary <目录>              在驱动的 Pod 里运行：供 wait 试探，并把自己放进目录供应用的 Pod 使用
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
-	"os/signal"
-	"syscall"
+	"path/filepath"
 	"time"
 
 	"maze/internal/nodeapi"
-
-	"golang.org/x/sys/unix"
 )
 
 func main() {
-	err := errors.New("用法：maze-node helper <JSON> | forward <JSON> | wait <地址> [forward]")
+	err := errors.New("用法：maze-node forward <JSON> | wait <socket> [forward] | canary <目录>")
 	if args := os.Args[1:]; len(args) > 1 {
 		switch args[0] {
-		case "helper":
-			err = helper(args[1])
 		case "forward":
 			err = forward(args[1])
 		case "wait":
-			if err = isolated(args[1]); err == nil && len(args) > 2 {
+			if err = isolated(args[1], nodeapi.IsolationTimeout); err == nil && len(args) > 2 {
 				err = forwarding()
 			}
+		case "canary":
+			err = canary(args[1], os.Getenv("POD_IP"))
 		}
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
-		if errors.Is(err, errMounted) {
-			os.Exit(nodeapi.ExitStillMounted)
-		}
 		os.Exit(1)
 	}
 }
 
-var errMounted = errors.New("overlay 没有卸载")
-
-func helper(arg string) error {
-	var h nodeapi.Helper
-	if err := json.Unmarshal([]byte(arg), &h); err != nil {
+// canary 监听一个谁都能连的 TCP 端口，并在 dir 的 socket 上告诉别人这个端口的地址。
+// socket 不经过网络，所以网络隔离之后仍然能用它确认金丝雀还活着。
+func canary(dir, ip string) error {
+	exe, err := os.Open("/proc/self/exe")
+	if err != nil {
 		return err
 	}
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
-	for i, m := range h.Mounts {
-		if err := mount(m); err != nil {
-			return errors.Join(err, unmountAll(h.Mounts[:i]))
-		}
-	}
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", h.Port))
+	defer exe.Close()
+	tmp := filepath.Join(dir, "."+nodeapi.NodeProgram)
+	os.Remove(tmp)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
 	if err != nil {
-		return errors.Join(err, unmountAll(h.Mounts))
+		return err
 	}
-	go func() {
+	_, err = io.Copy(f, exe)
+	if err := errors.Join(err, f.Close(), os.Chmod(tmp, 0o555), os.Rename(tmp, filepath.Join(dir, nodeapi.NodeProgram))); err != nil {
+		return err
+	}
+
+	tcp, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		return err
+	}
+	sock := filepath.Join(dir, nodeapi.CanarySocket)
+	os.Remove(sock)
+	unix, err := net.Listen("unix", sock)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(sock, 0o666); err != nil {
+		return err
+	}
+	// 重启过的金丝雀，编号不同
+	id := fmt.Sprintf("%s %d\n", tcp.Addr(), time.Now().UnixNano())
+	failed := make(chan error, 2)
+	serve := func(l net.Listener, reply string) {
 		for {
-			c, err := ln.Accept()
+			c, err := l.Accept()
 			if err != nil {
+				failed <- err
 				return
 			}
+			c.SetDeadline(time.Now().Add(time.Second))
+			io.WriteString(c, reply)
 			c.Close()
 		}
-	}()
-	fmt.Println(nodeapi.Ready)
-	<-stop
-	return unmountAll(h.Mounts)
+	}
+	go serve(tcp, "")
+	go serve(unix, id)
+	return <-failed
 }
 
-func mount(m nodeapi.Overlay) error {
-	// 节点断电或 helper 被强杀时会留下旧的挂载。同一个改动层不能同时挂两次
-	for {
-		if err := unix.Unmount(m.At, unix.UMOUNT_NOFOLLOW); errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOENT) {
-			break
-		} else if err != nil {
-			return fmt.Errorf("清理 %s 上的旧挂载：%w", m.At, err)
-		}
+func askCanary(sock string) (id, addr string, err error) {
+	c, err := net.DialTimeout("unix", sock, time.Second)
+	if err != nil {
+		return "", "", err
 	}
-	if err := os.MkdirAll(m.At, 0o755); err != nil {
-		return err
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(time.Second))
+	b, err := io.ReadAll(c)
+	if err != nil {
+		return "", "", err
 	}
-	opt := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s,userxattr,redirect_dir=nofollow", m.Lower, m.Upper, m.Work)
-	if err := unix.Mount("overlay", m.At, "overlay", 0, opt); err != nil {
-		return fmt.Errorf("挂载 overlay（%s）：%w", opt, err)
+	if _, err := fmt.Sscan(string(b), &addr); err != nil {
+		return "", "", err
 	}
-	return nil
+	return string(b), addr, nil
 }
 
-func unmountAll(ms []nodeapi.Overlay) (err error) {
-	for _, m := range ms {
-		var e error
-		for range 50 { // 应用的 Pod 刚删除时可能还占用着
-			if e = unix.Unmount(m.At, unix.UMOUNT_NOFOLLOW); !errors.Is(e, unix.EBUSY) {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		if e != nil {
-			e = fmt.Errorf("%w：%s：%w", errMounted, m.At, e)
-		}
-		err = errors.Join(err, e)
-	}
-	return err
-}
-
-// isolated 反复连接 helper 的端口，直到连不上为止。
+// isolated 反复连接金丝雀的端口，直到连不上为止。
 //
 // k8s 不保证 Pod 启动时网络策略已经生效（实测 k3s 有约 0.2 秒的空窗，期间什么都能访问）。
-// helper 允许任何人连接，所以连不上就说明本 Pod 的策略已经生效。集群不执行网络策略时会一直连得上，
-// 于是超时退出，应用不会启动。
-func isolated(addr string) error {
-	deadline := time.Now().Add(nodeapi.IsolationTimeout)
+// 金丝雀允许任何人连接，所以连不上就说明本 Pod 的策略已经生效，前提是它一直活着：
+// 连接前后都通过 socket 问一次，答案相同才算数。集群不执行网络策略时会一直连得上，于是超时退出，应用不会启动。
+func isolated(sock string, limit time.Duration) error {
+	why := errors.New("网络隔离没有生效，拒绝启动应用。请检查集群是否支持 NetworkPolicy")
+	last := why
+	deadline := time.Now().Add(limit)
 	for blocked := 0; blocked < 2; time.Sleep(50 * time.Millisecond) {
-		if c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond); err != nil {
-			blocked++
-			continue
-		} else {
-			c.Close()
-			blocked = 0
-		}
 		if time.Now().After(deadline) {
-			return errors.New("网络隔离没有生效，拒绝启动应用。请检查集群是否支持 NetworkPolicy")
+			return last
 		}
+		before, addr, err := askCanary(sock)
+		if err != nil {
+			blocked, last = 0, fmt.Errorf("无法确认网络隔离是否生效，拒绝启动应用：%w", err)
+			continue
+		}
+		c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)
+		if err == nil {
+			c.Close()
+			blocked, last = 0, why
+			continue
+		}
+		if after, _, err := askCanary(sock); err != nil || after != before {
+			blocked, last = 0, fmt.Errorf("无法确认网络隔离是否生效，拒绝启动应用：金丝雀中途重启了")
+			continue
+		}
+		blocked++
 	}
 	return nil
 }

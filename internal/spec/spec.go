@@ -219,7 +219,7 @@ func parse(doc []byte) (*Object, error) {
 		s := &App{}
 		o.Spec = s
 		if err = strict(raw.Spec, s); err == nil {
-			err = s.check()
+			err = s.Check()
 		}
 	case "MazePolicy":
 		s := &Policy{}
@@ -248,7 +248,8 @@ func (h *HomeDir) check() error {
 	return nil
 }
 
-func (a *App) check() error {
+// Check 校验一个应用声明。
+func (a *App) Check() error {
 	if a.Image == "" || strings.HasPrefix(a.Image, "-") {
 		return fmt.Errorf("缺少 image，或 image 不合法")
 	}

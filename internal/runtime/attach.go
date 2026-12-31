@@ -18,7 +18,7 @@ import (
 
 // attach 连接应用的输入，out 不为空时也连接输出。
 func (k *K3s) attach(ctx context.Context, pod string, in io.Reader, out io.Writer, tty bool, size remotecommand.TerminalSizeQueue) error {
-	url := k.c.CoreV1().RESTClient().Post().Resource("pods").Namespace(k.ns).Name(pod).SubResource("attach").
+	url := k.c.CoreV1().RESTClient().Post().Resource("pods").Namespace(k.NS).Name(pod).SubResource("attach").
 		VersionedParams(&core.PodAttachOptions{Container: "app", Stdin: true, Stdout: out != nil, TTY: tty}, scheme.ParameterCodec).URL()
 	ws, err := remotecommand.NewWebSocketExecutor(k.cfg, "GET", url.String())
 	if err != nil {
@@ -45,7 +45,7 @@ func (k *K3s) terminal(ctx context.Context, pod string) error {
 	defer term.Restore(fd, old)
 	// 连上之前应用已经输出的内容只在日志里，而日志只有完整的行。
 	// 所以一开始就输出、又不换行的提示会看不到。shell 不受影响：窗口大小变化时它会重画提示符
-	if b, err := k.c.CoreV1().Pods(k.ns).GetLogs(pod, &core.PodLogOptions{Container: "app"}).DoRaw(ctx); err == nil {
+	if b, err := k.c.CoreV1().Pods(k.NS).GetLogs(pod, &core.PodLogOptions{Container: "app"}).DoRaw(ctx); err == nil {
 		os.Stdout.Write(b)
 	}
 	q := make(winch, 1)
